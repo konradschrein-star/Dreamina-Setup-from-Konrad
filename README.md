@@ -4,8 +4,9 @@ Turn your own ByteDance Dreamina account into a local, **Zero-CDP REST API** for
 
 Zero external npm runtime dependencies. Runs on Node.js >= 22 + Chromium / Chrome for Testing (or AliasMode Chromium) with an isolated MV3 extension bridge, built-in loopback proxy relay, AES-256-GCM encrypted credentials at rest, and durable multi-account job/credit queuing.
 
-- **Don't want to self-host?** Get managed hosting + a dedicated static ISP IP for **$30/mo** at [avatarity.dev/dreamina](https://avatarity.dev/dreamina).
-- **Saved you hundreds of dollars on Seedance?** Leave a tip and a note in the Tip Jar at [avatarity.dev/dreamina#tip-jar](https://avatarity.dev/dreamina#tip-jar).
+- **Don't want to self-host?** Get managed hosting + a dedicated static ISP IP for **$30/mo** (+$15/mo per extra account) at [avatarity.dev/Dreamina-Setup-For-Free](https://avatarity.dev/Dreamina-Setup-For-Free).
+- **Want a full-on managed setup?** Join the [Discord server](https://discord.gg/J92WETCATH) or message [@konradschreiner](https://x.com/konradschreiner).
+- **Saved you hundreds of dollars on Seedance?** Leave a tip and a note in the Tip Jar at [avatarity.dev/Dreamina-Setup-For-Free#tip-jar](https://avatarity.dev/Dreamina-Setup-For-Free#tip-jar).
 
 ---
 
@@ -131,8 +132,9 @@ Poll `GET /v1/jobs/<jobId>` until `status` is `completed`, then download the MP4
 
 ## Managed Hosting & Support
 
-- **Managed Hosting ($30/mo, Dedicated IP included):** [avatarity.dev/dreamina](https://avatarity.dev/dreamina)
-- **Tip Jar (Stripe + Custom Message):** [avatarity.dev/dreamina#tip-jar](https://avatarity.dev/dreamina#tip-jar)
+- **Managed Hosting ($30/mo + $15/mo per extra account, Dedicated IP included):** [avatarity.dev/Dreamina-Setup-For-Free](https://avatarity.dev/Dreamina-Setup-For-Free)
+- **Full-On Managed Setup & Community:** [Join Discord](https://discord.gg/J92WETCATH) or contact [@konradschreiner](https://x.com/konradschreiner)
+- **Tip Jar (Stripe + Custom Message):** [avatarity.dev/Dreamina-Setup-For-Free#tip-jar](https://avatarity.dev/Dreamina-Setup-For-Free#tip-jar)
 - **Enterprise Seedance (`$0.173/s`, 100+ concurrency):** [avatarity.dev/seedance](https://avatarity.dev/seedance)
 
 MIT Licensed. Use responsibly and in accordance with your local laws and platform terms.
