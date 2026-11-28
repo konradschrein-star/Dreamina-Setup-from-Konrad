@@ -1,0 +1,1222 @@
+'use strict';
+
+/**
+ * Standalone Seedance Dreamina API Server (Zero-Dependency Node 22+ HTTP Service).
+ *
+ * Exposes account pool management, Zero-CDP AliasMode Chromium 155 profile control,
+ * pre-flight fingerprint auditing, and Seedance video generation endpoints backed by
+ * private MV3 extension Direct-RPC.
+ */
+
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const http = require('node:http');
+const path = require('node:path');
+
+const { DreaminaBridgeSession } = require('./lib/dreamina-bridge-host');
+const { loginDreaminaAccount } = require('./lib/dreamina-auth');
+const { DreaminaDirectRpc, DreaminaRpcError } = require('./lib/dreamina-direct-rpc');
+const { listSupportedModels, estimateGenerationCost } = require('./lib/dreamina-pricing');
+const { computeAccountDispatchJitterMs } = require('./lib/fingerprint-guard');
+const { DreaminaJobLedger } = require('./lib/job-ledger');
+const { StaticProxyPool } = require('./lib/proxy-pool');
+const {
+  decryptSecret,
+  encryptSecret,
+  loadOrCreateSecretsKey,
+  maskProxyUrl,
+  normalizeProxyHostPort,
+  validateExternalProxyUrl,
+} = require('./lib/secrets');
+const { redact } = require('./lib/egress');
+
+const MAX_BODY_BYTES = 1024 * 1024;
+const COOLDOWN_RATE_LIMIT_MS = 10 * 60 * 1000;
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > MAX_BODY_BYTES) {
+        reject(Object.assign(new Error('Request body too large'), { statusCode: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(Object.assign(new Error('Invalid JSON body'), { statusCode: 400 }));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function sendJson(res, statusCode, payload) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
+function sanitizeAccountPublic(acc) {
+  return {
+    id: acc.id,
+    ownerId: acc.ownerId || 'operator',
+    email: acc.email || null,
+    accountUid: acc.accountUid || null,
+    proxyCountry: acc.proxyCountry || null,
+    proxySource: acc.proxySource || (acc.proxy ? 'pool' : null),
+    proxyHost: acc.proxy ? maskProxyUrl(acc.proxy) : null,
+    hasProxy: Boolean(acc.proxy),
+    hasCookies: Array.isArray(acc.cookies) && acc.cookies.length > 0,
+    hasStoredPassword: Boolean(acc.encryptedPassword),
+    creditsRemaining: Number(acc.creditsRemaining) || 0,
+    maxConcurrency: Number(acc.maxConcurrency) || 2,
+    status: acc.status || 'new',
+    cooldownUntil: acc.cooldownUntil || null,
+    lastError: acc.lastError || null,
+    updatedAt: acc.updatedAt || null,
+  };
+}
+
+function normalizeEmail(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  return trimmed || null;
+}
+
+class DreaminaAccountStore {
+  constructor(dataDir, options = {}) {
+    this.dataDir = dataDir;
+    this.storePath = path.join(dataDir, 'accounts.json');
+    this.secretsKey = options.secretsKey || loadOrCreateSecretsKey(dataDir);
+    this.accounts = new Map();
+    this.load();
+  }
+
+  _deserializeAccount(raw) {
+    if (!raw || !raw.id) return null;
+    const item = { ...raw };
+    if (typeof item.proxy === 'string') {
+      try {
+        item.proxy = decryptSecret(item.proxy, this.secretsKey);
+      } catch {
+        item.proxy = null;
+      }
+    }
+    if (typeof item.cookies === 'string') {
+      try {
+        const plain = decryptSecret(item.cookies, this.secretsKey);
+        item.cookies = JSON.parse(plain);
+      } catch {
+        item.cookies = [];
+      }
+    }
+    return item;
+  }
+
+  _serializeAccount(acc) {
+    const out = { ...acc };
+    if (out.proxy) {
+      out.proxy = encryptSecret(out.proxy, this.secretsKey);
+    }
+    if (Array.isArray(out.cookies) && out.cookies.length > 0) {
+      out.cookies = encryptSecret(JSON.stringify(out.cookies), this.secretsKey);
+    }
+    return out;
+  }
+
+  load() {
+    this.accounts.clear();
+    if (!fs.existsSync(this.storePath)) return;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.storePath, 'utf8'));
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          const decoded = this._deserializeAccount(item);
+          if (decoded && decoded.id) {
+            this.accounts.set(String(decoded.id), decoded);
+          }
+        }
+      }
+    } catch (err) {
+      console.error('[SeedanceDreaminaAPI] Failed to load account store:', redact(err.message));
+    }
+  }
+
+  save() {
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    const serialized = Array.from(this.accounts.values()).map((acc) => this._serializeAccount(acc));
+    const tmp = `${this.storePath}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(serialized, null, 2), { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmp, this.storePath);
+    try {
+      fs.chmodSync(this.storePath, 0o600);
+    } catch {
+      // Windows NTFS ignores POSIX chmod
+    }
+  }
+
+  list() {
+    return Array.from(this.accounts.values()).map(sanitizeAccountPublic);
+  }
+
+  get(id) {
+    return this.accounts.get(String(id)) || null;
+  }
+
+  findDuplicate({ email = null, accountUid = null, excludeId = null } = {}) {
+    const targetEmail = normalizeEmail(email);
+    const targetUid = accountUid ? String(accountUid).trim() : null;
+    for (const acc of this.accounts.values()) {
+      if (excludeId && acc.id === excludeId) continue;
+      const accEmail = normalizeEmail(acc.email);
+      if (targetEmail && accEmail && accEmail === targetEmail) {
+        return { field: 'email', account: acc };
+      }
+      if (targetUid && acc.accountUid && String(acc.accountUid).trim() === targetUid) {
+        return { field: 'accountUid', account: acc };
+      }
+    }
+    return null;
+  }
+
+  findByProxyHostPort(hostPort, { excludeId = null } = {}) {
+    if (!hostPort) return null;
+    const normalized = String(hostPort).trim().toLowerCase();
+    for (const acc of this.accounts.values()) {
+      if (excludeId && acc.id === excludeId) continue;
+      if (normalizeProxyHostPort(acc.proxy) === normalized) {
+        return acc;
+      }
+    }
+    return null;
+  }
+
+  removeAccount(id) {
+    const existed = this.accounts.delete(String(id));
+    if (existed) {
+      this.save();
+    }
+    return existed;
+  }
+
+  upsertMany(items) {
+    if (!Array.isArray(items)) {
+      throw Object.assign(new Error('accounts must be an array'), { statusCode: 400 });
+    }
+    let added = 0;
+    let updated = 0;
+    for (const raw of items) {
+      if (!raw || !raw.id) continue;
+      const id = String(raw.id).trim();
+      const existing = this.accounts.get(id) || {};
+      const next = {
+        ...existing,
+        id,
+        ownerId: raw.ownerId ?? existing.ownerId ?? 'operator',
+        email: raw.email ?? existing.email ?? null,
+        accountUid: raw.accountUid ?? existing.accountUid ?? null,
+        proxy: raw.proxy ?? existing.proxy ?? null,
+        proxyCountry: raw.proxyCountry ?? existing.proxyCountry ?? null,
+        proxySource: raw.proxySource ?? existing.proxySource ?? (raw.proxy || existing.proxy ? 'pool' : null),
+        encryptedPassword:
+          raw.encryptedPassword !== undefined
+            ? raw.encryptedPassword
+            : raw.password
+            ? encryptSecret(String(raw.password), this.secretsKey)
+            : (existing.encryptedPassword ?? null),
+        mwebOrigin: raw.mwebOrigin ?? existing.mwebOrigin ?? null,
+        commerceOrigin: raw.commerceOrigin ?? existing.commerceOrigin ?? null,
+        did: raw.did ?? existing.did ?? null,
+        workspaceId: raw.workspaceId ?? existing.workspaceId ?? null,
+        cookies: Array.isArray(raw.cookies) ? raw.cookies : (existing.cookies || []),
+        creditsRemaining: Number.isFinite(Number(raw.creditsRemaining))
+          ? Number(raw.creditsRemaining)
+          : (existing.creditsRemaining ?? 0),
+        maxConcurrency: Number.isFinite(Number(raw.maxConcurrency)) && Number(raw.maxConcurrency) > 0
+          ? Number(raw.maxConcurrency)
+          : (existing.maxConcurrency ?? 2),
+        status: raw.status || existing.status || (raw.cookies?.length ? 'active' : 'new'),
+        lastError: raw.lastError !== undefined ? raw.lastError : (existing.lastError ?? null),
+        updatedAt: new Date().toISOString(),
+      };
+      if (this.accounts.has(id)) updated++;
+      else added++;
+      this.accounts.set(id, next);
+    }
+    this.save();
+    return { added, updated, total: this.accounts.size };
+  }
+
+  updateAccount(id, patch) {
+    const key = String(id);
+    const existing = this.accounts.get(key);
+    if (!existing) return null;
+    const next = {
+      ...existing,
+      ...patch,
+      id: existing.id,
+      updatedAt: new Date().toISOString(),
+    };
+    this.accounts.set(key, next);
+    this.save();
+    return next;
+  }
+
+  acquireEligibleAccount(preferredId = null, busySet = new Set()) {
+    const now = Date.now();
+    const isEligible = (acc) => {
+      if (!acc || busySet.has(acc.id)) return false;
+      if (acc.status === 'auth_expired' || acc.status === 'banned' || acc.status === 'exhausted') return false;
+      if (acc.cooldownUntil && Date.parse(acc.cooldownUntil) > now) return false;
+      return true;
+    };
+
+    if (preferredId) {
+      const hit = this.accounts.get(String(preferredId));
+      return isEligible(hit) ? hit : null;
+    }
+
+    const candidates = Array.from(this.accounts.values()).filter(isEligible);
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => (Number(b.creditsRemaining) || 0) - (Number(a.creditsRemaining) || 0));
+    return candidates[0];
+  }
+}
+
+function mapRpcErrorToHttp(err) {
+  if (!(err instanceof DreaminaRpcError)) {
+    return { status: Number(err?.statusCode) || 500, code: err?.code || 'INTERNAL_ERROR' };
+  }
+  switch (err.code) {
+    case 'INVALID_PROMPT':
+    case 'UNSUPPORTED_REFERENCE_IMAGE':
+    case 'UNSUPPORTED_MODEL':
+    case 'UNSUPPORTED_RESOLUTION':
+      return { status: 400, code: err.code };
+    case 'AUTH_EXPIRED':
+      return { status: 401, code: err.code };
+    case 'INSUFFICIENT_CREDITS':
+      return { status: 402, code: err.code };
+    case 'SAFETY_REJECTED':
+      return { status: 422, code: err.code };
+    case 'RATE_LIMITED':
+      return { status: 429, code: err.code };
+    case 'RISK_CHALLENGE':
+    case 'FINGERPRINT_AUDIT_FAILED':
+      return { status: 403, code: err.code };
+    case 'NO_ELIGIBLE_ACCOUNT':
+      return { status: Number(err.statusCode) || 409, code: err.code };
+    case 'POLL_TIMEOUT':
+    case 'DOWNLOAD_TIMEOUT':
+      return { status: 504, code: err.code };
+    default:
+      return { status: 502, code: err.code };
+  }
+}
+
+function createApiServer(options = {}) {
+  const dataDir = path.resolve(options.dataDir || process.env.DREAMINA_DATA_DIR || path.join(process.cwd(), 'data'));
+  const mediaDir = path.join(dataDir, 'media');
+  const apiKey = options.apiKey !== undefined ? options.apiKey : (process.env.DREAMINA_API_KEY || '');
+  const secretsKey = loadOrCreateSecretsKey(dataDir, options.secretsKey !== undefined ? options.secretsKey : process.env.DREAMINA_SECRETS_KEY);
+  const store = new DreaminaAccountStore(dataDir, { secretsKey });
+  const proxyPool = options.proxyPool || new StaticProxyPool(dataDir);
+  proxyPool.syncBindings(Array.from(store.accounts.values()));
+  const jobLedger = new DreaminaJobLedger(dataDir, { defaultMaxConcurrency: options.defaultMaxConcurrency || 2 });
+  const activeSessions = new Map();
+  const inFlightOpens = new Map();
+  const connectingEmails = new Set();
+  const auditedSessions = new Set();
+  const lastDispatchAt = new Map();
+  const backgroundTasks = new Set();
+  const loginFn = typeof options.loginFn === 'function' ? options.loginFn : loginDreaminaAccount;
+
+  function isAuthorized(req) {
+    if (!apiKey) return true;
+    const auth = String(req.headers.authorization || '');
+    return auth === `Bearer ${apiKey}`;
+  }
+
+  async function getOrOpenSession(account, opts = {}) {
+    const existing = activeSessions.get(account.id);
+    if (existing) return existing;
+
+    const pendingOpen = inFlightOpens.get(account.id);
+    if (pendingOpen) return pendingOpen;
+
+    const openPromise = (async () => {
+      let session = null;
+      try {
+        if (typeof options.sessionFactory === 'function') {
+          session = await options.sessionFactory(account, opts);
+        } else {
+          const defaultHeadless =
+            process.env.DREAMINA_HEADLESS === 'false'
+              ? false
+              : process.platform === 'linux' && Boolean(process.env.DISPLAY)
+              ? false
+              : true;
+          session = new DreaminaBridgeSession({
+            profileId: account.id,
+            userDataDir: path.join(dataDir, 'dreamina-profiles', account.id),
+            proxy: account.proxy || null,
+            proxyCountry: account.proxyCountry || undefined,
+            headless: opts.headed ? false : defaultHeadless,
+            captureEnabled: Boolean(opts.captureEnabled),
+          });
+          await session.start({ skipProxyPreflight: Boolean(opts.skipProxyPreflight || !account.proxy) });
+          if (Array.isArray(account.cookies) && account.cookies.length > 0) {
+            const existingCookies =
+              typeof session.getCookies === 'function'
+                ? await session.getCookies('capcut.com').catch(() => [])
+                : [];
+            const profileHasSession = existingCookies.some(
+              (c) => c && (c.name === 'sessionid' || c.name === 'sessionid_ss') && c.hasValue !== false
+            );
+            if (!profileHasSession) {
+              await session.seedCookies(account.cookies);
+            }
+          }
+        }
+
+        if (!auditedSessions.has(account.id) && typeof session.probeFingerprintAndAudit === 'function') {
+          const nav = await session.navigateOrOpen(
+            'https://dreamina.capcut.com/ai-tool/generate',
+            'https://dreamina.capcut.com/*'
+          );
+          const audit = await session.probeFingerprintAndAudit(nav.tabId);
+          if (!audit.passed) {
+            throw new DreaminaRpcError(
+              'FINGERPRINT_AUDIT_FAILED',
+              `Pre-flight fingerprint audit failed for ${account.id}: ${audit.violations.join(', ')}`
+            );
+          }
+          auditedSessions.add(account.id);
+        }
+
+        activeSessions.set(account.id, session);
+        return session;
+      } catch (err) {
+        if (session && typeof session.close === 'function') {
+          await session.close().catch(() => {});
+        }
+        throw err;
+      } finally {
+        inFlightOpens.delete(account.id);
+      }
+    })();
+
+    inFlightOpens.set(account.id, openPromise);
+    return openPromise;
+  }
+
+  function buildRpc(account, session) {
+    if (typeof options.rpcFactory === 'function') {
+      return options.rpcFactory(account, session);
+    }
+    return new DreaminaDirectRpc({
+      session,
+      region: account.proxyCountry || undefined,
+      mwebOrigin: account.mwebOrigin || undefined,
+      commerceOrigin: account.commerceOrigin || undefined,
+      did: account.did || undefined,
+      workspaceId: account.workspaceId || undefined,
+    });
+  }
+
+  function handleRpcFailure(accountId, err) {
+    if (err instanceof DreaminaRpcError) {
+      if (err.code === 'AUTH_EXPIRED') {
+        store.updateAccount(accountId, { status: 'auth_expired', lastError: err.code });
+      } else if (err.code === 'INSUFFICIENT_CREDITS') {
+        store.updateAccount(accountId, { status: 'exhausted', creditsRemaining: 0, lastError: err.code });
+      } else if (err.code === 'RATE_LIMITED') {
+        store.updateAccount(accountId, {
+          cooldownUntil: new Date(Date.now() + COOLDOWN_RATE_LIMIT_MS).toISOString(),
+          lastError: err.code,
+        });
+      } else if (err.code === 'RISK_CHALLENGE') {
+        store.updateAccount(accountId, { status: 'risk_challenged', lastError: err.code });
+      }
+    }
+  }
+
+  async function refreshAccountCredits(account) {
+    const session = await getOrOpenSession(account, {
+      skipProxyPreflight: !account.proxy,
+    });
+    const rpc = buildRpc(account, session);
+    const credits = await rpc.getCredits();
+    store.updateAccount(account.id, {
+      creditsRemaining: credits.totalCredits,
+      status: credits.totalCredits > 0 ? 'active' : 'exhausted',
+      lastError: null,
+    });
+    const cap = jobLedger.inspectAccountCapacity({
+      ...account,
+      creditsRemaining: credits.totalCredits,
+    });
+    return {
+      accountId: account.id,
+      vipCredit: credits.vipCredit,
+      giftCredit: credits.giftCredit,
+      purchaseCredit: credits.purchaseCredit,
+      totalCredits: credits.totalCredits,
+      reservedCredits: cap.reservedCredits,
+      availableCredits: cap.availableCredits,
+      vipLevel: credits.vipLevel,
+    };
+  }
+
+  function buildSupplySummary(filters = {}) {
+    const allowedSet = Array.isArray(filters.accountIds) ? new Set(filters.accountIds.map(String)) : null;
+    const ownerFilter = filters.ownerId ? String(filters.ownerId).trim() : null;
+    const rawAccounts = Array.from(store.accounts.values()).filter((acc) => {
+      if (allowedSet && !allowedSet.has(String(acc.id))) return false;
+      if (ownerFilter && String(acc.ownerId || 'operator') !== ownerFilter) return false;
+      return true;
+    });
+    const now = Date.now();
+    let totalCredits = 0;
+    let reservedCredits = 0;
+    let availableCredits = 0;
+    let totalSlots = 0;
+    let activeJobsCount = 0;
+    let eligibleAccounts = 0;
+
+    const accounts = rawAccounts.map((acc) => {
+      const cap = jobLedger.inspectAccountCapacity(acc);
+      const activeJobIds = jobLedger.getActiveJobs(acc.id).map((j) => j.jobId);
+      const healthy =
+        acc.status !== 'auth_expired' &&
+        acc.status !== 'banned' &&
+        acc.status !== 'exhausted' &&
+        acc.status !== 'risk_challenged' &&
+        (!acc.cooldownUntil || Date.parse(acc.cooldownUntil) <= now);
+      if (healthy && cap.freeSlots > 0 && cap.availableCredits > 0) {
+        eligibleAccounts++;
+      }
+      totalCredits += cap.totalCredits;
+      reservedCredits += cap.reservedCredits;
+      availableCredits += cap.availableCredits;
+      totalSlots += cap.maxConcurrency;
+      activeJobsCount += cap.activeCount;
+      return {
+        ...sanitizeAccountPublic(acc),
+        activeCount: cap.activeCount,
+        freeSlots: cap.freeSlots,
+        reservedCredits: cap.reservedCredits,
+        availableCredits: cap.availableCredits,
+        activeJobIds,
+      };
+    });
+
+    const poolStatus = proxyPool.getStatus();
+    return {
+      totalAccounts: rawAccounts.length,
+      eligibleAccounts,
+      activeSessions: activeSessions.size,
+      totalCredits,
+      reservedCredits,
+      availableCredits,
+      totalSlots,
+      activeJobs: activeJobsCount,
+      freeSlots: Math.max(0, totalSlots - activeJobsCount),
+      proxies: {
+        total: poolStatus.total,
+        bound: poolStatus.bound,
+        free: poolStatus.free,
+      },
+      accounts,
+    };
+  }
+
+  async function finalizeJobExecution({ account, rpc, job, pollParams, download, creditsBefore }) {
+    try {
+      const result = await rpc.pollTask({
+        submitId: pollParams.submitId,
+        historyRecordId: pollParams.historyRecordId,
+        timeoutMs: Number(pollParams.timeoutMs) || 180000,
+        pollIntervalMs: Number(pollParams.pollIntervalMs) || 4000,
+      });
+
+      let mediaUrl = null;
+      let bytes = result.sizeBytes || null;
+      if (download !== false && result.videoUrl) {
+        const filename = `${pollParams.submitId}.mp4`;
+        const destPath = path.join(mediaDir, filename);
+        const dl = await rpc.downloadVideo(result.videoUrl, destPath, account.proxy || null);
+        mediaUrl = `/v1/media/${filename}`;
+        bytes = dl.bytes;
+      }
+
+      let creditsAfter = null;
+      let creditsSpent = job.estimatedCredits;
+      if (typeof rpc.getCredits === 'function') {
+        try {
+          const fresh = await rpc.getCredits();
+          creditsAfter = fresh.totalCredits;
+          const delta = creditsBefore - creditsAfter;
+          if (Number.isFinite(delta) && delta >= 0) {
+            creditsSpent = delta;
+          }
+          store.updateAccount(account.id, {
+            creditsRemaining: creditsAfter,
+            status: creditsAfter > 0 ? 'active' : 'exhausted',
+            lastError: null,
+          });
+        } catch {
+          creditsAfter = Math.max(0, creditsBefore - (Number(job.estimatedCredits) || 0));
+          store.updateAccount(account.id, { creditsRemaining: creditsAfter });
+        }
+      }
+
+      const updatedJob = jobLedger.updateJob(job.jobId, {
+        status: 'completed',
+        videoUrl: result.videoUrl,
+        coverUrl: result.coverUrl || null,
+        videoId: result.videoId || null,
+        mediaUrl,
+        sizeBytes: bytes,
+        creditsSpent,
+      });
+      return { job: updatedJob, creditsAfter };
+    } catch (err) {
+      handleRpcFailure(account.id, err);
+      jobLedger.updateJob(job.jobId, {
+        status: 'failed',
+        errorCode: err.code || 'GENERATION_FAILED',
+        error: redact(err.message || String(err)),
+      });
+      throw err;
+    }
+  }
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+      const pathname = reqUrl.pathname;
+
+      if (req.method === 'GET' && pathname === '/health') {
+        const summary = buildSupplySummary();
+        sendJson(res, 200, {
+          ok: true,
+          service: 'seedance-dreamina-api',
+          zeroCdp: true,
+          activeSessions: activeSessions.size,
+          activeJobs: summary.activeJobs,
+          totalAccounts: summary.totalAccounts,
+          eligibleAccounts: summary.eligibleAccounts,
+          availableCredits: summary.availableCredits,
+        });
+        return;
+      }
+
+      if (!isAuthorized(req)) {
+        sendJson(res, 401, { ok: false, error: 'Unauthorized' });
+        return;
+      }
+
+      const parseScopeFilters = () => {
+        const ownerId = reqUrl.searchParams.get('ownerId') || null;
+        const accountIds = reqUrl.searchParams.has('accountIds')
+          ? String(reqUrl.searchParams.get('accountIds') || '')
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : null;
+        return { ownerId, accountIds };
+      };
+
+      if (req.method === 'GET' && pathname === '/v1/status') {
+        sendJson(res, 200, { ok: true, ...buildSupplySummary(parseScopeFilters()) });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/supply/summary') {
+        sendJson(res, 200, { ok: true, ...buildSupplySummary(parseScopeFilters()) });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/proxies') {
+        sendJson(res, 200, { ok: true, ...proxyPool.getStatus() });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/models') {
+        sendJson(res, 200, { ok: true, models: listSupportedModels() });
+        return;
+      }
+
+      if ((req.method === 'GET' || req.method === 'POST') && pathname === '/v1/models/estimate') {
+        const params =
+          req.method === 'POST'
+            ? await readJsonBody(req)
+            : {
+                model: reqUrl.searchParams.get('model') || 'seedance-2.5',
+                resolution: reqUrl.searchParams.get('resolution') || '480p',
+                duration: reqUrl.searchParams.get('duration') || '5',
+              };
+        const estimate = estimateGenerationCost(params);
+        sendJson(res, 200, { ok: true, estimate });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/accounts') {
+        sendJson(res, 200, { ok: true, accounts: buildSupplySummary(parseScopeFilters()).accounts });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/v1/accounts/import') {
+        const body = await readJsonBody(req);
+        const summary = store.upsertMany(body.accounts || []);
+        proxyPool.syncBindings(Array.from(store.accounts.values()));
+        sendJson(res, 200, { ok: true, ...summary });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/v1/accounts/connect') {
+        const body = await readJsonBody(req);
+        const email = normalizeEmail(body.email);
+        const password = typeof body.password === 'string' ? body.password : '';
+        const ownerId = String(body.ownerId || 'operator').trim() || 'operator';
+        const reauth = Boolean(body.reauth);
+        const rawProxyUrl = typeof body.proxyUrl === 'string' && body.proxyUrl.trim() ? body.proxyUrl.trim() : null;
+
+        if (!email || !email.includes('@')) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_EMAIL', error: 'A valid Dreamina email address is required' });
+          return;
+        }
+        if (!password || password.length < 4) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_PASSWORD', error: 'Dreamina account password is required' });
+          return;
+        }
+        if (connectingEmails.has(email)) {
+          sendJson(res, 409, { ok: false, code: 'ACCOUNT_DUPLICATE', error: 'This Dreamina email is currently being connected' });
+          return;
+        }
+
+        const existingDupe = store.findDuplicate({ email });
+        if (existingDupe && !(reauth && String(existingDupe.account.ownerId || 'operator') === ownerId)) {
+          sendJson(res, 409, {
+            ok: false,
+            code: 'ACCOUNT_DUPLICATE',
+            error: `Dreamina account "${email}" is already connected to another seat`,
+          });
+          return;
+        }
+
+        const targetId = existingDupe ? existingDupe.account.id : `dm_byo_${crypto.randomBytes(6).toString('hex')}`;
+        const isExisting = Boolean(existingDupe);
+        let chosenProxy = isExisting ? existingDupe.account.proxy : null;
+        let chosenCountry = body.country
+          ? String(body.country).trim().toUpperCase()
+          : (isExisting ? existingDupe.account.proxyCountry : null);
+        let proxySource = isExisting ? (existingDupe.account.proxySource || 'pool') : 'pool';
+        let claimedPoolProxy = false;
+
+        if (rawProxyUrl) {
+          const validated = validateExternalProxyUrl(rawProxyUrl, {
+            blockedHosts: options.blockedProxyHosts,
+          });
+          if (proxyPool.hasHostPort(validated.hostPort)) {
+            sendJson(res, 409, {
+              ok: false,
+              code: 'PROXY_CONFLICT',
+              error: 'That proxy endpoint is reserved by the managed IP pool',
+            });
+            return;
+          }
+          const conflictingAccount = store.findByProxyHostPort(validated.hostPort, { excludeId: targetId });
+          if (conflictingAccount && String(conflictingAccount.ownerId || 'operator') !== ownerId) {
+            sendJson(res, 409, {
+              ok: false,
+              code: 'PROXY_ALREADY_IN_USE',
+              error: 'That proxy endpoint is already bound to another Dreamina account',
+            });
+            return;
+          }
+          if (isExisting && existingDupe.account.proxySource !== 'byo') {
+            proxyPool.releaseProxy(targetId);
+          }
+          chosenProxy = validated.proxyUrl;
+          proxySource = 'byo';
+          chosenCountry = chosenCountry || 'US';
+        } else if (!chosenProxy) {
+          const claimed = proxyPool.claimProxyForAccount(targetId, { country: chosenCountry });
+          chosenProxy = claimed.proxy;
+          chosenCountry = chosenCountry || claimed.country || 'US';
+          proxySource = 'pool';
+          claimedPoolProxy = true;
+        }
+
+        const closeActiveIfAny = async () => {
+          const opened = activeSessions.get(targetId);
+          if (opened && typeof opened.close === 'function') {
+            await opened.close().catch(() => {});
+          }
+          activeSessions.delete(targetId);
+          auditedSessions.delete(targetId);
+        };
+
+        const rollbackNewConnect = () => {
+          if (claimedPoolProxy && !isExisting) {
+            proxyPool.releaseProxy(targetId);
+          }
+          if (!isExisting) {
+            fs.rmSync(path.join(dataDir, 'dreamina-profiles', targetId), { recursive: true, force: true });
+          }
+        };
+
+        connectingEmails.add(email);
+        try {
+          await closeActiveIfAny();
+          const loginResult = await loginFn({
+            dataDir,
+            profileId: targetId,
+            email,
+            password,
+            proxy: chosenProxy,
+            proxyCountry: chosenCountry,
+            maxConcurrency: Number(body.maxConcurrency) || 2,
+          });
+
+          if (loginResult.accountUid) {
+            const uidDupe = store.findDuplicate({ accountUid: loginResult.accountUid, excludeId: targetId });
+            if (uidDupe) {
+              rollbackNewConnect();
+              sendJson(res, 409, {
+                ok: false,
+                code: 'ACCOUNT_DUPLICATE',
+                error: 'This underlying Dreamina UID is already connected',
+              });
+              return;
+            }
+          }
+
+          store.upsertMany([
+            {
+              ...loginResult,
+              id: targetId,
+              email,
+              password,
+              ownerId,
+              proxy: chosenProxy,
+              proxyCountry: chosenCountry || loginResult.proxyCountry || 'US',
+              proxySource,
+              lastError: null,
+            },
+          ]);
+          const saved = store.get(targetId);
+          sendJson(res, isExisting ? 200 : 201, {
+            ok: true,
+            reauthenticated: isExisting,
+            account: sanitizeAccountPublic(saved),
+            proxies: {
+              total: proxyPool.getStatus().total,
+              bound: proxyPool.getStatus().bound,
+              free: proxyPool.getStatus().free,
+            },
+          });
+        } catch (err) {
+          rollbackNewConnect();
+          throw err;
+        } finally {
+          connectingEmails.delete(email);
+        }
+        return;
+      }
+
+      const deleteAccountMatch = pathname.match(/^\/v1\/accounts\/([A-Za-z0-9._-]+)$/);
+      if (req.method === 'DELETE' && deleteAccountMatch) {
+        const accountId = deleteAccountMatch[1];
+        const account = store.get(accountId);
+        if (!account) {
+          sendJson(res, 404, { ok: false, code: 'ACCOUNT_NOT_FOUND', error: 'Account not found' });
+          return;
+        }
+        const ownerCheck = reqUrl.searchParams.get('ownerId');
+        if (ownerCheck && String(account.ownerId || 'operator') !== String(ownerCheck)) {
+          sendJson(res, 403, { ok: false, code: 'FORBIDDEN', error: 'Account does not belong to this owner' });
+          return;
+        }
+        const activeSession = activeSessions.get(accountId);
+        if (activeSession && typeof activeSession.close === 'function') {
+          await activeSession.close().catch(() => {});
+        }
+        activeSessions.delete(accountId);
+        auditedSessions.delete(accountId);
+        const released = proxyPool.releaseProxy(accountId);
+        store.removeAccount(accountId);
+        fs.rmSync(path.join(dataDir, 'dreamina-profiles', accountId), { recursive: true, force: true });
+        sendJson(res, 200, {
+          ok: true,
+          deletedId: accountId,
+          releasedProxies: released.releasedCount,
+          proxies: {
+            total: proxyPool.getStatus().total,
+            bound: proxyPool.getStatus().bound,
+            free: proxyPool.getStatus().free,
+          },
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/v1/accounts/refresh-credits') {
+        const results = [];
+        for (const acc of store.accounts.values()) {
+          if (acc.status === 'auth_expired' || acc.status === 'banned') continue;
+          try {
+            const refreshed = await refreshAccountCredits(acc);
+            results.push({ ok: true, ...refreshed });
+          } catch (err) {
+            handleRpcFailure(acc.id, err);
+            results.push({ ok: false, accountId: acc.id, code: err.code || 'ERROR', error: redact(err.message) });
+          }
+        }
+        sendJson(res, 200, { ok: true, refreshed: results, supply: buildSupplySummary() });
+        return;
+      }
+
+      const creditsMatch = pathname.match(/^\/v1\/accounts\/([A-Za-z0-9._-]+)\/credits$/);
+      if (req.method === 'GET' && creditsMatch) {
+        const account = store.get(creditsMatch[1]);
+        if (!account) {
+          sendJson(res, 404, { ok: false, error: 'Account not found' });
+          return;
+        }
+        try {
+          const credits = await refreshAccountCredits(account);
+          sendJson(res, 200, { ok: true, ...credits });
+        } catch (err) {
+          handleRpcFailure(account.id, err);
+          const mapped = mapRpcErrorToHttp(err);
+          sendJson(res, mapped.status, { ok: false, code: mapped.code, error: redact(err.message || String(err)) });
+        }
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/jobs') {
+        const status = reqUrl.searchParams.get('status') || null;
+        const accountId = reqUrl.searchParams.get('accountId') || null;
+        const accountIds = reqUrl.searchParams.has('accountIds')
+          ? String(reqUrl.searchParams.get('accountIds') || '')
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : null;
+        const limit = reqUrl.searchParams.get('limit') || 100;
+        sendJson(res, 200, {
+          ok: true,
+          jobs: jobLedger.listJobs({ status, accountId, accountIds, limit }),
+        });
+        return;
+      }
+
+      const jobMatch = pathname.match(/^\/v1\/jobs\/([A-Za-z0-9._-]+)$/);
+      if (req.method === 'GET' && jobMatch) {
+        const job = jobLedger.getJob(jobMatch[1]);
+        if (!job) {
+          sendJson(res, 404, { ok: false, error: 'Job not found' });
+          return;
+        }
+        sendJson(res, 200, { ok: true, job });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/v1/jobs/recover') {
+        const recoverable = jobLedger.getRecoverableJobs();
+        const recoveredIds = [];
+        for (const job of recoverable) {
+          const account = store.get(job.accountId);
+          if (!account) continue;
+          const p = (async () => {
+            const session = await getOrOpenSession(account, { skipProxyPreflight: !account.proxy });
+            const rpc = buildRpc(account, session);
+            await finalizeJobExecution({
+              account,
+              rpc,
+              job,
+              pollParams: { submitId: job.submitId, historyRecordId: job.historyRecordId },
+              download: true,
+              creditsBefore: Number(account.creditsRemaining) || 0,
+            });
+          })().catch(() => {});
+          backgroundTasks.add(p);
+          p.finally(() => backgroundTasks.delete(p));
+          recoveredIds.push(job.jobId);
+        }
+        sendJson(res, 202, { ok: true, recoveringCount: recoveredIds.length, jobIds: recoveredIds });
+        return;
+      }
+
+      const mediaMatch = pathname.match(/^\/v1\/media\/([A-Za-z0-9._-]+\.mp4)$/);
+      if (req.method === 'GET' && mediaMatch) {
+        const safeName = path.basename(mediaMatch[1]);
+        const filePath = path.join(mediaDir, safeName);
+        if (!fs.existsSync(filePath)) {
+          sendJson(res, 404, { ok: false, error: 'Media file not found' });
+          return;
+        }
+        const stat = fs.statSync(filePath);
+        res.writeHead(200, {
+          'Content-Type': 'video/mp4',
+          'Content-Length': stat.size,
+        });
+        fs.createReadStream(filePath).pipe(res);
+        return;
+      }
+
+      const probeMatch = pathname.match(/^\/v1\/profiles\/([A-Za-z0-9._-]+)\/probe$/);
+      if (req.method === 'POST' && probeMatch) {
+        const account = store.get(probeMatch[1]);
+        if (!account) {
+          sendJson(res, 404, { ok: false, error: 'Account not found' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const session = await getOrOpenSession(account, {
+          headed: Boolean(body.headed),
+          skipProxyPreflight: Boolean(body.skipProxyPreflight),
+        });
+        const nav = await session.navigateOrOpen(
+          body.targetUrl || 'https://dreamina.capcut.com/ai-tool/generate',
+          'https://dreamina.capcut.com/*'
+        );
+        const audit = await session.probeFingerprintAndAudit(nav.tabId);
+        if (audit.passed) auditedSessions.add(account.id);
+        sendJson(res, 200, { ok: audit.passed, audit });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/v1/video/generate') {
+        const body = await readJsonBody(req);
+        if (!body.prompt || typeof body.prompt !== 'string' || !body.prompt.trim()) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_PROMPT', error: 'prompt is required' });
+          return;
+        }
+        if (
+          (Array.isArray(body.referenceImages) && body.referenceImages.length > 0) ||
+          body.firstFrame ||
+          body.lastFrame ||
+          body.imageUrl
+        ) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'UNSUPPORTED_REFERENCE_IMAGE',
+            error: 'Image-to-video / reference-image upload requires ImageX schema capture; only text-to-video is enabled.',
+          });
+          return;
+        }
+
+        const cost = estimateGenerationCost({
+          model: body.model || 'seedance-2.5',
+          resolution: body.resolution || '480p',
+          duration: body.duration || 5,
+        });
+
+        let lease;
+        try {
+          lease = jobLedger.acquireAccountAndCreateJob(Array.from(store.accounts.values()), {
+            accountId: body.accountId || null,
+            accountIds: Array.isArray(body.accountIds) ? body.accountIds : null,
+            ownerId: body.ownerId || null,
+            prompt: body.prompt.trim(),
+            model: cost.model,
+            modelReqKey: cost.modelReqKey,
+            resolution: cost.resolution,
+            durationSec: cost.durationSec,
+            aspectRatio: body.aspectRatio || '16:9',
+            estimatedCredits: body.enableUnlimited ? 0 : cost.creditsRequired,
+            enableUnlimited: Boolean(body.enableUnlimited),
+          });
+        } catch (leaseErr) {
+          sendJson(res, leaseErr.statusCode || 409, {
+            ok: false,
+            code: leaseErr.code || 'NO_ELIGIBLE_ACCOUNT',
+            reason: leaseErr.reason || null,
+            error: redact(leaseErr.message),
+          });
+          return;
+        }
+
+        const { account, job } = lease;
+        const creditsBefore = Number(account.creditsRemaining) || 0;
+
+        try {
+          const jitterMs = computeAccountDispatchJitterMs(account.id, lastDispatchAt.get(account.id));
+          if (jitterMs > 0) {
+            await new Promise((r) => setTimeout(r, jitterMs));
+          }
+          lastDispatchAt.set(account.id, Date.now());
+
+          const session = await getOrOpenSession(account, {
+            headed: Boolean(body.headed),
+            skipProxyPreflight: Boolean(body.skipProxyPreflight || !account.proxy),
+          });
+          const rpc = buildRpc(account, session);
+          const submitted = await rpc.submitVideoGeneration({
+            prompt: body.prompt.trim(),
+            duration: cost.durationSec,
+            resolution: cost.resolution,
+            aspectRatio: body.aspectRatio,
+            model: cost.model,
+            seed: body.seed,
+            enableUnlimited: Boolean(body.enableUnlimited),
+            workspaceId: body.workspaceId,
+          });
+
+          const runningJob = jobLedger.updateJob(job.jobId, {
+            status: 'running',
+            submitId: submitted.submitId,
+            taskId: submitted.taskId,
+            historyRecordId: submitted.historyRecordId,
+          });
+
+          if (body.wait === false) {
+            const bgPromise = finalizeJobExecution({
+              account,
+              rpc,
+              job: runningJob,
+              pollParams: {
+                submitId: submitted.submitId,
+                historyRecordId: submitted.historyRecordId,
+                timeoutMs: body.timeoutMs,
+                pollIntervalMs: body.pollIntervalMs,
+              },
+              download: body.download,
+              creditsBefore,
+            }).catch(() => {});
+            backgroundTasks.add(bgPromise);
+            bgPromise.finally(() => backgroundTasks.delete(bgPromise));
+
+            sendJson(res, 202, {
+              ok: true,
+              jobId: runningJob.jobId,
+              status: 'running',
+              accountId: account.id,
+              estimatedCredits: runningJob.estimatedCredits,
+              creditsBefore,
+              ...submitted,
+            });
+            return;
+          }
+
+          const { job: completedJob, creditsAfter } = await finalizeJobExecution({
+            account,
+            rpc,
+            job: runningJob,
+            pollParams: {
+              submitId: submitted.submitId,
+              historyRecordId: submitted.historyRecordId,
+              timeoutMs: body.timeoutMs,
+              pollIntervalMs: body.pollIntervalMs,
+            },
+            download: body.download,
+            creditsBefore,
+          });
+
+          sendJson(res, 200, {
+            ok: true,
+            jobId: completedJob.jobId,
+            status: 'completed',
+            accountId: account.id,
+            submitId: submitted.submitId,
+            taskId: submitted.taskId,
+            historyRecordId: submitted.historyRecordId,
+            model: cost.model,
+            modelReqKey: submitted.modelReqKey,
+            durationSec: submitted.durationSec,
+            resolution: submitted.resolution,
+            aspectRatio: submitted.aspectRatio,
+            estimatedCredits: completedJob.estimatedCredits,
+            creditsSpent: completedJob.creditsSpent,
+            creditsRemainingAfter: creditsAfter,
+            videoUrl: completedJob.videoUrl,
+            coverUrl: completedJob.coverUrl,
+            videoId: completedJob.videoId,
+            mediaUrl: completedJob.mediaUrl,
+            sizeBytes: completedJob.sizeBytes,
+          });
+        } catch (err) {
+          handleRpcFailure(account.id, err);
+          jobLedger.updateJob(job.jobId, {
+            status: 'failed',
+            errorCode: err.code || 'SUBMISSION_FAILED',
+            error: redact(err.message || String(err)),
+          });
+          const mapped = mapRpcErrorToHttp(err);
+          sendJson(res, mapped.status, {
+            ok: false,
+            jobId: job.jobId,
+            accountId: account.id,
+            code: mapped.code,
+            error: redact(err.message || String(err)),
+          });
+        }
+        return;
+      }
+
+      sendJson(res, 404, { ok: false, error: 'Not found' });
+    } catch (err) {
+      const status = Number(err.statusCode) || 500;
+      sendJson(res, status, { ok: false, code: err.code || undefined, error: redact(err.message || String(err)) });
+    }
+  });
+
+  return {
+    server,
+    store,
+    proxyPool,
+    jobLedger,
+    activeSessions,
+    async close() {
+      if (backgroundTasks.size > 0) {
+        await Promise.race([
+          Promise.allSettled(Array.from(backgroundTasks)),
+          new Promise((r) => setTimeout(r, 2000)),
+        ]);
+      }
+      for (const s of activeSessions.values()) {
+        await s.close().catch(() => {});
+      }
+      activeSessions.clear();
+      await new Promise((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+if (require.main === module) {
+  const port = Number.parseInt(process.env.PORT || '5955', 10);
+  const host = process.env.HOST || '127.0.0.1';
+  const app = createApiServer();
+  app.server.listen(port, host, () => {
+    console.log(`[SeedanceDreaminaAPI] Listening on http://${host}:${port} (Zero-CDP AliasMode mode)`);
+  });
+  const shutdown = async () => {
+    await app.close();
+    process.exit(0);
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+}
+
+module.exports = {
+  DreaminaAccountStore,
+  createApiServer,
+};

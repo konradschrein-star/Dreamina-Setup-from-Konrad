@@ -1,0 +1,138 @@
+# Dreamina Setup from Konrad
+
+Turn your own ByteDance Dreamina account into a local, **Zero-CDP REST API** for **Seedance 2.5**, **Seedance 2.0**, **Veo 3.1**, **Gemini Omni 1.2**, **Wan 3.0**, and **HappyHorse 1.1**.
+
+Zero external npm runtime dependencies. Runs on Node.js >= 22 + Chromium / Chrome for Testing (or AliasMode Chromium) with an isolated MV3 extension bridge, built-in loopback proxy relay, AES-256-GCM encrypted credentials at rest, and durable multi-account job/credit queuing.
+
+- **Don't want to self-host?** Get managed hosting + a dedicated static ISP IP for **$30/mo** at [avatarity.dev/dreamina](https://avatarity.dev/dreamina).
+- **Saved you hundreds of dollars on Seedance?** Leave a tip and a note in the Tip Jar at [avatarity.dev/dreamina#tip-jar](https://avatarity.dev/dreamina#tip-jar).
+
+---
+
+## Why This Exists (720p Seedance 2.5 Reality)
+
+| Provider | 720p Price / sec | vs. Dreamina Promo |
+| --- | ---: | ---: |
+| fal.ai | `$0.473/s` | 10.9x more expensive |
+| WaveSpeed AI | `$0.360/s` | 8.3x more expensive |
+| Kie.ai | `$0.315/s` | 7.3x more expensive |
+| Higgsfield | `$0.265/s` | 6.1x more expensive |
+| ByteDance Official (BytePlus) | `$0.231/s` | 5.3x more expensive |
+| Avatarity Enterprise (`/seedance`) | `$0.173/s` | -25% off official, 100+ concurrency |
+| **Self-Hosted Dreamina Ultra Promo** | **`~$0.043/s`** | **81% cheaper than official** |
+
+---
+
+## Fast Setup With Claude Code (Recommended)
+
+This repository includes a dedicated [`CLAUDE.md`](./CLAUDE.md) playbook so Claude Code, Cursor, or any coding agent can set everything up for you automatically.
+
+Clone the repo, open Claude Code in the folder, and paste:
+
+```text
+Read CLAUDE.md and set up this Dreamina API server on my machine.
+Verify Node >= 22, locate or install a Chromium / Chrome for Testing binary that supports --load-extension, create .env with a random DREAMINA_API_KEY, run npm run check, start the server, walk me through logging into my Dreamina account once, and run a 480p 4-second test video to verify it works end to end.
+```
+
+---
+
+## Manual Quick Start
+
+### Requirements
+- **Node.js >= 22** (uses built-in `node:http`, `node:crypto`, `node:test`, zero `npm install` needed)
+- **Chromium / Chrome for Testing / AliasMode Chromium** (Note: branded Google Chrome 137+ removed `--load-extension`, so use Chromium, Playwright's bundled Chromium, Chrome for Testing, or AliasMode Chromium)
+- A **Dreamina** account (`dreamina.capcut.com`)
+- *(Optional but recommended for servers)* A dedicated static ISP HTTP/SOCKS5 proxy per account
+
+### 1. Clone and configure
+
+```bash
+git clone https://github.com/konradschrein-star/Dreamina-Setup-from-Konrad.git
+cd Dreamina-Setup-from-Konrad
+cp .env.example .env
+```
+
+Edit `.env`:
+- Set `DREAMINA_API_KEY` to a random hex secret (e.g. `openssl rand -hex 24`).
+- Set `CHROME_EXECUTABLE` to your Chromium / Chrome for Testing binary path (or leave blank to auto-detect).
+
+### 2. Run the verification suite
+
+```bash
+npm run check
+```
+
+### 3. Capture your Dreamina session (one-time browser login)
+
+```bash
+node scripts/dreamina-capture-session.js \
+  --profile dreamina_01 \
+  --country US \
+  --headed
+```
+
+Sign in to Dreamina in the opened browser window. Once logged in, close or press Enter as prompted so cookies flush cleanly to `data/dreamina-profiles/dreamina_01`.
+
+*(For headless email/password login with a proxy, see `scripts/dreamina-login.js` or `POST /v1/accounts/connect`.)*
+
+### 4. Start the API server
+
+```bash
+npm start
+```
+
+### 5. Generate your first video
+
+```bash
+curl -X POST http://127.0.0.1:5981/v1/video/generate \
+  -H "Authorization: Bearer YOUR_DREAMINA_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "seedance-2.5",
+    "prompt": "Slow tracking shot across a foggy pine valley at sunrise, natural cinema lighting",
+    "resolution": "720p",
+    "duration": 5,
+    "aspectRatio": "16:9",
+    "wait": false
+  }'
+```
+
+Poll `GET /v1/jobs/<jobId>` until `status` is `completed`, then download the MP4 from `GET /v1/media/<filename>`.
+
+---
+
+## How the Zero-CDP Architecture Works
+
+1. **No Playwright / Patchright / `--remote-debugging-port`:** Launches Chromium with zero DevTools protocol ports, avoiding `Runtime.enable`, `Error.stack` detection traps, and headless `1280x720` leaks.
+2. **Native `webmssdk` Signing:** An isolated MV3 extension (`extensions/dreamina-bridge/`) connects over an authenticated loopback WebSocket (`127.0.0.1`) and runs API calls in `world: "MAIN"` using native `window.fetch()`, so Dreamina's own `webmssdk` attaches live `msToken`, `X-Bogus`, and `X-Gnarly` signatures.
+3. **Built-In Proxy Auth Relay:** Authenticated HTTP/SOCKS5 proxies are terminated on a local loopback relay (`src/lib/local-proxy-relay.js`) so proxy credentials never leak into browser args or extension UI.
+4. **Durable Queue & Credit Accounting:** `src/lib/job-ledger.js` persists every job in `data/jobs.json`, reserves credits before dispatch, enforces per-account concurrency slots, and reconciles exact `creditsSpent`.
+
+---
+
+## HTTP Endpoints
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/health` | Service, pool, active-job, and available-credit health check |
+| `GET` | `/v1/status` | Live status + active workers |
+| `GET` | `/v1/supply/summary` | Per-account slots, reserved/available credits, active jobs |
+| `GET` | `/v1/models` | All supported models, resolutions, and credit-per-second rates |
+| `POST` | `/v1/models/estimate` | Pre-flight credit cost estimate (`model`, `resolution`, `duration`) |
+| `GET` | `/v1/accounts` | List configured accounts (all secrets redacted) |
+| `POST` | `/v1/accounts/connect` | Connect a Dreamina account with optional proxy + AES-256-GCM storage |
+| `POST` | `/v1/accounts/import` | Import an existing profile/account config |
+| `GET` | `/v1/accounts/:id/credits` | Live credit balance lookup |
+| `POST` | `/v1/video/generate` | Submit a video job (`wait: true` sync or `wait: false` async) |
+| `GET` | `/v1/jobs` & `/v1/jobs/:id` | List or poll durable video jobs |
+| `GET` | `/v1/media/:filename` | Stream or download completed MP4 files |
+
+---
+
+## Managed Hosting & Support
+
+- **Managed Hosting ($30/mo, Dedicated IP included):** [avatarity.dev/dreamina](https://avatarity.dev/dreamina)
+- **Tip Jar (Stripe + Custom Message):** [avatarity.dev/dreamina#tip-jar](https://avatarity.dev/dreamina#tip-jar)
+- **Enterprise Seedance (`$0.173/s`, 100+ concurrency):** [avatarity.dev/seedance](https://avatarity.dev/seedance)
+
+MIT Licensed. Use responsibly and in accordance with your local laws and platform terms.

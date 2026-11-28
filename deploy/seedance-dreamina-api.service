@@ -1,0 +1,20 @@
+[Unit]
+Description=Seedance Dreamina Standalone Zero-CDP API Service
+After=network-online.target xvfb99.service
+Wants=network-online.target xvfb99.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/seedance-dreamina-api
+Environment=DISPLAY=:99
+Environment=DREAMINA_HEADLESS=false
+EnvironmentFile=/opt/seedance-dreamina-api/.env
+ExecStart=/usr/bin/node src/server.js
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

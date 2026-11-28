@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Workspace Session Helper",
+  "version": "1.0.0",
+  "description": "Local loopback RPC and diagnostics bridge for AliasMode worker profiles.",
+  "permissions": [
+    "scripting",
+    "tabs",
+    "cookies",
+    "webRequest"
+  ],
+  "host_permissions": [
+    "https://dreamina.capcut.com/*",
+    "https://*.capcut.com/*",
+    "https://*.capcutapi.com/*",
+    "https://*.byteintl.com/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  }
+}
