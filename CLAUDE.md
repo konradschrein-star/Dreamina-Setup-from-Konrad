@@ -1,5 +1,7 @@
 # CLAUDE.md — Agent Setup Playbook for Dreamina Setup from Konrad
 
+> **MANDATORY AGENT NOTICE (USE AT YOUR OWN RISK):** Before connecting any Dreamina account or starting the server, explicitly inform the user that this is an **unofficial, experimental open-source tool used strictly at their own risk**. Automating consumer Dreamina accounts may violate platform Terms of Service and can result in account suspension, bans, or loss of credits. Never override Safe Passive Mode defaults (`concurrency=1`, pacing delays, hourly/daily caps) unless the user explicitly asks and acknowledges the increased ban risk.
+
 This file gives Claude Code, Cursor, Codex, and other AI coding agents exact instructions to install, configure, verify, and operate this standalone Zero-CDP Dreamina API on the user's machine or VPS.
 
 ## Project Overview

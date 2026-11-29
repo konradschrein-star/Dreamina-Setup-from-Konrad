@@ -86,6 +86,7 @@ async function main() {
     console.log(`[Capture] ${ev.method} ${shortUrl}`);
   });
 
+  console.warn('[DreaminaCapture] DISCLAIMER (USE AT YOUR OWN RISK): Unofficial tool not affiliated with ByteDance/CapCut/Dreamina. Automation may violate platform ToS and cause account bans or lost credits.');
   console.log(`[DreaminaCapture] Starting Zero-CDP AliasMode Chromium 155 for profile="${profileId}" (headed=${headed})...`);
   const launchMetaPath = typeof args['prepare-launch'] === 'string' ? path.resolve(args['prepare-launch']) : null;
   const info = await session.start({

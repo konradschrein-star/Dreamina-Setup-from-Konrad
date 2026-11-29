@@ -1,5 +1,8 @@
 # Dreamina Setup from Konrad
 
+> [!WARNING]
+> **USE AT YOUR OWN RISK.** This is an unofficial, experimental open-source project and is **not affiliated with, endorsed by, or supported by ByteDance, CapCut, or Dreamina**. Automating consumer accounts may violate platform Terms of Service and **can result in account warnings, temporary locks, permanent bans, or loss of paid credits**. This software is provided **"AS IS"** with zero warranty and zero liability. Do **not** run this on an account or credit balance you cannot afford to lose.
+
 Turn your own ByteDance Dreamina account into a local, **Zero-CDP REST API** for **Seedance 2.5**, **Seedance 2.0**, **Veo 3.1**, **Gemini Omni 1.2**, **Wan 3.0**, and **HappyHorse 1.1**.
 
 Zero external npm runtime dependencies. Runs on Node.js >= 22 + Chromium / Chrome for Testing (or AliasMode Chromium) with an isolated MV3 extension bridge, built-in loopback proxy relay, AES-256-GCM encrypted credentials at rest, and durable multi-account job/credit queuing.
@@ -150,4 +153,13 @@ Poll `GET /v1/jobs/<jobId>` until `status` is `completed`, then download the MP4
 - **Tip Jar (Stripe + Custom Message):** [avatarity.dev/Dreamina-Setup-For-Free/tip](https://avatarity.dev/Dreamina-Setup-For-Free/tip)
 - **Enterprise Seedance (`$0.173/s`, 100+ concurrency):** [avatarity.dev/seedance](https://avatarity.dev/seedance)
 
-MIT Licensed. Use responsibly and in accordance with your local laws and platform terms.
+---
+
+## Disclaimer & Liability (Use At Your Own Risk)
+
+- **Unofficial tool:** This repository is an independent open-source project with no affiliation to ByteDance, CapCut, or Dreamina.
+- **Account ban risk:** Even with Safe Passive Mode (`v0.2.0`) enabled, platform detection systems change without notice. Using this tool **may violate Dreamina/CapCut Terms of Service** and can result in account suspension, permanent bans, or forfeited credits.
+- **No warranty, no liability:** By cloning, installing, or running this repository, you accept **100% responsibility** for how you use it and any resulting account, financial, or legal consequences. The author provides this code **"AS IS"** under the MIT License without warranty of any kind and will not compensate or replace banned accounts or lost credits.
+- **Need a clean, ToS-safe enterprise option with zero consumer-account risk?** Use official BytePlus APIs or [Avatarity Enterprise Seedance (`$0.173/s`, 100+ concurrency)](https://avatarity.dev/seedance).
+
+MIT Licensed. Use strictly at your own risk.

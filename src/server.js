@@ -1365,6 +1365,9 @@ if (require.main === module) {
     console.log(
       `[SeedanceDreaminaAPI] Listening on http://${host}:${port} (Zero-CDP Safe Passive Mode: concurrency=${app.jobLedger.defaultMaxConcurrency}, max/hr=${app.jobLedger.maxJobsPerHour}, max/day=${app.jobLedger.maxJobsPerDay}, headless=${isHeadless})`
     );
+    console.warn(
+      '[SeedanceDreaminaAPI] DISCLAIMER (USE AT YOUR OWN RISK): Unofficial tool not affiliated with ByteDance/CapCut/Dreamina. Automation may violate platform ToS and cause account bans or lost credits. Provided AS IS with zero liability.'
+    );
     if (isHeadless) {
       console.warn(
         '[SeedanceDreaminaAPI] WARNING: Running headless (--headless=new) increases Dreamina ban risk. Prefer headed mode (DREAMINA_HEADLESS=false or Xvfb :99).'
