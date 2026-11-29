@@ -24,12 +24,21 @@ describe('Seedance Dreamina HTTP API Server', () => {
         async close() {},
       }),
       rpcFactory: (account) => ({
+        async uploadImage(input) {
+          return { kind: 'image', uri: 'tos-us/preuploaded.png', imageUri: 'tos-us/preuploaded.png', width: 1280, height: 720, format: 'png', inputSeen: Boolean(input) };
+        },
+        async uploadVideo(input) {
+          return { kind: 'video', vid: 'v09044preup', uri: 'tos-us/preup.mp4', width: 1280, height: 720, duration: 4, durationMs: 4000, inputSeen: Boolean(input) };
+        },
+        async uploadAudio(input) {
+          return { kind: 'audio', vid: 'a09044preup', uri: 'tos-us/preup.mp3', duration: 5, durationMs: 5000, inputSeen: Boolean(input) };
+        },
         async getCredits() {
           return {
-            vipCredit: 120,
+            vipCredit: 320,
             giftCredit: 30,
             purchaseCredit: 0,
-            totalCredits: 150,
+            totalCredits: 350,
             vipLevel: 'standard',
           };
         },
@@ -127,16 +136,38 @@ describe('Seedance Dreamina HTTP API Server', () => {
       });
       assert.equal(creditsRes.status, 200);
       const creditsJson = await creditsRes.json();
-      assert.equal(creditsJson.totalCredits, 150);
+      assert.equal(creditsJson.totalCredits, 350);
 
-      // Reject unsupported I2V reference images fail-closed
+      // Reject >9 reference images cleanly with TOO_MANY_MATERIALS
+      const tooManyRes = await fetch(`${base}/v1/video/generate`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          prompt: 'Too many refs',
+          referenceImages: Array.from({ length: 10 }, (_, i) => `https://example.com/${i}.png`),
+        }),
+      });
+      assert.equal(tooManyRes.status, 400);
+      assert.equal((await tooManyRes.json()).code, 'TOO_MANY_MATERIALS');
+
+      // Multimodal generation (start/end frame + reference image/video) forwards cleanly
       const i2vRes = await fetch(`${base}/v1/video/generate`, {
         method: 'POST',
         headers: authHeaders,
-        body: JSON.stringify({ prompt: 'Animate this image', firstFrame: 'https://example.com/a.png' }),
+        body: JSON.stringify({
+          prompt: 'Animate @image1 into @video1',
+          duration: 4,
+          resolution: '480p',
+          firstFrame: { imageUri: 'tos-us/f1.png', width: 1280, height: 720 },
+          lastFrame: { imageUri: 'tos-us/f2.png', width: 1280, height: 720 },
+          referenceImages: [{ imageUri: 'tos-us/ref1.png', width: 1024, height: 1024 }],
+          startVideo: { vid: 'v09044start', duration: 4 },
+          endVideo: { vid: 'v09044end', duration: 4 },
+        }),
       });
-      assert.equal(i2vRes.status, 400);
-      assert.equal((await i2vRes.json()).code, 'UNSUPPORTED_REFERENCE_IMAGE');
+      assert.equal(i2vRes.status, 200);
+      const i2vJson = await i2vRes.json();
+      assert.equal(i2vJson.ok, true);
 
       // Full Direct-RPC generate + media endpoint
       const genRes = await fetch(`${base}/v1/video/generate`, {
@@ -157,6 +188,31 @@ describe('Seedance Dreamina HTTP API Server', () => {
       assert.equal(mediaRes.headers.get('content-type'), 'video/mp4');
       const mediaBuf = Buffer.from(await mediaRes.arrayBuffer());
       assert.equal(mediaBuf.subarray(4, 8).toString('latin1'), 'ftyp');
+
+      // Standalone media pre-upload endpoints (image, video, audio)
+      const upImg = await fetch(`${base}/v1/media/upload-image`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ dataUri: `data:image/png;base64,${Buffer.from('IMG').toString('base64')}` }),
+      }).then((r) => r.json());
+      assert.equal(upImg.ok, true);
+      assert.equal(upImg.asset.uri, 'tos-us/preuploaded.png');
+
+      const upVid = await fetch(`${base}/v1/media/upload-video`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ dataUri: `data:video/mp4;base64,${Buffer.from('VID').toString('base64')}` }),
+      }).then((r) => r.json());
+      assert.equal(upVid.ok, true);
+      assert.equal(upVid.asset.vid, 'v09044preup');
+
+      const upAud = await fetch(`${base}/v1/media/upload-audio`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ dataUri: `data:audio/mpeg;base64,${Buffer.from('AUD').toString('base64')}` }),
+      }).then((r) => r.json());
+      assert.equal(upAud.ok, true);
+      assert.equal(upAud.asset.vid, 'a09044preup');
 
       // Simulate AUTH_EXPIRED -> returns 401 and marks account auth_expired
       simulateAuthExpired = true;
@@ -201,6 +257,15 @@ describe('Seedance Dreamina HTTP API Server', () => {
       creditRefreshIntervalMs: 0,
       sessionFactory: async () => ({ async close() {} }),
       rpcFactory: (account) => ({
+        async uploadImage(input) {
+          return { kind: 'image', uri: 'tos-us/preuploaded.png', imageUri: 'tos-us/preuploaded.png', width: 1280, height: 720, format: 'png', inputSeen: Boolean(input) };
+        },
+        async uploadVideo(input) {
+          return { kind: 'video', vid: 'v09044preup', uri: 'tos-us/preup.mp4', width: 1280, height: 720, duration: 4, durationMs: 4000, inputSeen: Boolean(input) };
+        },
+        async uploadAudio(input) {
+          return { kind: 'audio', vid: 'a09044preup', uri: 'tos-us/preup.mp3', duration: 5, durationMs: 5000, inputSeen: Boolean(input) };
+        },
         async getCredits() {
           const bal = balances.get(account.id) || 0;
           return { vipCredit: bal, giftCredit: 0, purchaseCredit: 0, totalCredits: bal, vipLevel: 'ultra' };

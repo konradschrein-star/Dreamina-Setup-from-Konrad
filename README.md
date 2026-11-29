@@ -118,6 +118,54 @@ Poll `GET /v1/jobs/<jobId>` until `status` is `completed`, then download the MP4
 
 ---
 
+## Multimodal Video Capabilities (v0.3.0)
+
+Every media field accepts a **remote HTTPS URL**, a **base64 data URI** (`data:image/png;base64,...`), a **local file path**, or a **pre-uploaded Dreamina asset object** (`{ imageUri }` / `{ vid }`). Assets upload automatically through Dreamina's ImageX (`scene: 2`) and VOD (`scene: 1`) AWS4-signed pipelines (routed through your bound proxy when configured).
+
+### 1. Start Frame / End Frame / Start + End Frame Interpolation
+```bash
+curl -X POST http://127.0.0.1:5981/v1/video/generate \
+  -H "Authorization: Bearer YOUR_DREAMINA_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "seedance-2.5",
+    "prompt": "Slow cinematic camera push transitioning seamlessly from dawn to night",
+    "firstFrame": "https://example.com/start.png",
+    "lastFrame": "https://example.com/end.png",
+    "resolution": "720p",
+    "duration": 5,
+    "wait": false
+  }'
+```
+*(Provide only `firstFrame` / `startFrame` / `imageUrl` for standard Image-to-Video, only `lastFrame` / `endFrame` for end-frame anchoring, or both for start-to-end interpolation.)*
+
+### 2. Omni Reference (Reference Images, Reference Videos, Reference Audios)
+Up to **9 `referenceImages`**, **3 `referenceVideos`** (max 15s total), and **3 `referenceAudios`**. Reference assets directly in your prompt using `@image1`, `@image2`, `@video1`, `@audio1`:
+```bash
+curl -X POST http://127.0.0.1:5981/v1/video/generate \
+  -H "Authorization: Bearer YOUR_DREAMINA_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "seedance-2.5",
+    "prompt": "Have the character from @image1 perform the camera movement from @video1 with the sound of @audio1",
+    "referenceImages": ["https://example.com/character.png"],
+    "referenceVideos": ["https://example.com/motion-ref.mp4"],
+    "referenceAudios": ["https://example.com/voice.mp3"],
+    "resolution": "720p",
+    "duration": 5,
+    "wait": false
+  }'
+```
+
+### 3. Start Video (Extend), End Video, Start + End Video & Video Edit
+- **Extend from a start video:** pass `"startVideo": "/path/to/clip.mp4"` (or `"extendVideo"`).
+- **Bridge start video to end video:** pass both `"startVideo"` and `"endVideo"` (or reference them explicitly with `@start_video` and `@end_video` in `prompt`).
+- **End reference video only:** pass `"endVideo": "https://example.com/ending.mp4"`.
+- **Edit a video segment:** pass `"editVideo": "/path/to/clip.mp4"`, `"editStartMs": 1000`, `"editEndMs": 4000`.
+- **Pre-upload once & reuse across renders:** call `POST /v1/media/upload-image`, `POST /v1/media/upload-video`, or `POST /v1/media/upload-audio`, then pass the returned `asset` object directly into `/v1/video/generate`.
+
+---
+
 ## How the Zero-CDP Architecture Works
 
 1. **No Playwright / Patchright / `--remote-debugging-port`:** Launches Chromium with zero DevTools protocol ports, avoiding `Runtime.enable`, `Error.stack` detection traps, and headless `1280x720` leaks.
@@ -140,7 +188,10 @@ Poll `GET /v1/jobs/<jobId>` until `status` is `completed`, then download the MP4
 | `POST` | `/v1/accounts/connect` | Connect a Dreamina account with optional proxy + AES-256-GCM storage |
 | `POST` | `/v1/accounts/import` | Import an existing profile/account config |
 | `GET` | `/v1/accounts/:id/credits` | Live credit balance lookup |
-| `POST` | `/v1/video/generate` | Submit a video job (`wait: true` sync or `wait: false` async) |
+| `POST` | `/v1/media/upload-image` | Pre-upload an image (URL/base64/local path) to Dreamina ImageX |
+| `POST` | `/v1/media/upload-video` | Pre-upload a reference video (max 15s) to Dreamina VOD |
+| `POST` | `/v1/media/upload-audio` | Pre-upload a reference audio clip to Dreamina VOD |
+| `POST` | `/v1/video/generate` | Submit T2V, I2V (start/end frames), Omni Reference, or start/end video job |
 | `GET` | `/v1/jobs` & `/v1/jobs/:id` | List or poll durable video jobs |
 | `GET` | `/v1/media/:filename` | Stream or download completed MP4 files |
 

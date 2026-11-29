@@ -24,11 +24,23 @@ const MODEL_CATALOG = Object.freeze({
       '1080p': { benefitType: 'seedance_25_1080p_no_input_video_output', creditsPerSec: 78 },
       '4k': { benefitType: 'seedance_25_4k_no_input_video_output', creditsPerSec: 121 },
     },
+    withInputVideoBenefits: {
+      '480p': { benefitType: 'seedance_25_480p_output', creditsPerSec: 15 },
+      '720p': { benefitType: 'seedance_25_720p_output', creditsPerSec: 32 },
+      '1080p': { benefitType: 'seedance_25_1080p_output', creditsPerSec: 78 },
+      '4k': { benefitType: 'seedance_25_4k_output', creditsPerSec: 121 },
+    },
     longVideoBenefits: {
       '480p': { benefitType: 'seedance_25_long_video_480p_no_input_video_output', creditsPerSec: 20 },
       '720p': { benefitType: 'seedance_25_long_video_720p_no_input_video_output', creditsPerSec: 39 },
       '1080p': { benefitType: 'seedance_25_long_video_1080p_no_input_video_output', creditsPerSec: 87 },
       '4k': { benefitType: 'seedance_25_long_video_4k_no_input_video_output', creditsPerSec: 133 },
+    },
+    longVideoWithInputVideoBenefits: {
+      '480p': { benefitType: 'seedance_25_long_video_480p_output', creditsPerSec: 20 },
+      '720p': { benefitType: 'seedance_25_long_video_720p_output', creditsPerSec: 39 },
+      '1080p': { benefitType: 'seedance_25_long_video_1080p_output', creditsPerSec: 87 },
+      '4k': { benefitType: 'seedance_25_long_video_4k_output', creditsPerSec: 133 },
     },
   },
   'seedance-2.5-flash': {
@@ -42,6 +54,10 @@ const MODEL_CATALOG = Object.freeze({
       '480p': { benefitType: 'seedance_25_flash_480p_no_input_video', creditsPerSec: 7 },
       '720p': { benefitType: 'seedance_25_flash_720p_no_input_video', creditsPerSec: 15 },
     },
+    withInputVideoBenefits: {
+      '480p': { benefitType: 'seedance_25_flash_480p_output', creditsPerSec: 7 },
+      '720p': { benefitType: 'seedance_25_flash_720p_output', creditsPerSec: 15 },
+    },
   },
   'seedance-2.5-draft': {
     id: 'seedance-2.5-draft',
@@ -54,6 +70,11 @@ const MODEL_CATALOG = Object.freeze({
       '480p': { benefitType: 'seedance_25_draft_480p_no_input_video_output', creditsPerSec: 12 },
       '1080p': { benefitType: 'seedance_25_draft_1080p_no_input_video_output', creditsPerSec: 78 },
       '4k': { benefitType: 'seedance_25_draft_4k_no_input_video_output', creditsPerSec: 121 },
+    },
+    withInputVideoBenefits: {
+      '480p': { benefitType: 'seedance_25_draft_480p_output', creditsPerSec: 12 },
+      '1080p': { benefitType: 'seedance_25_draft_1080p_output', creditsPerSec: 78 },
+      '4k': { benefitType: 'seedance_25_draft_4k_output', creditsPerSec: 121 },
     },
   },
   'seedance-2.0': {
@@ -69,6 +90,12 @@ const MODEL_CATALOG = Object.freeze({
       '1080p': { benefitType: 'seedance_20_pro_1080p_output', creditsPerSec: 36 },
       '4k': { benefitType: 'seedance_20_pro_4k_output', creditsPerSec: 84 },
     },
+    withInputVideoBenefits: {
+      '480p': { benefitType: 'dreamina_video_seedance_20_video_add', creditsPerSec: 7 },
+      '720p': { benefitType: 'dreamina_video_seedance_20_video_add', creditsPerSec: 15 },
+      '1080p': { benefitType: 'dreamina_video_seedance_20_video_add', creditsPerSec: 36 },
+      '4k': { benefitType: 'dreamina_video_seedance_20_video_add', creditsPerSec: 84 },
+    },
   },
   'seedance-2.0-fast': {
     id: 'seedance-2.0-fast',
@@ -81,6 +108,11 @@ const MODEL_CATALOG = Object.freeze({
       '480p': { benefitType: 'seedance_20_fast_480p_output', creditsPerSec: 6 },
       '720p': { benefitType: 'seedance_20_fast_720p_output', creditsPerSec: 7 },
       '1080p': { benefitType: 'seedance_20_fast_1080p_output', creditsPerSec: 13 },
+    },
+    withInputVideoBenefits: {
+      '480p': { benefitType: 'dreamina_seedance_20_fast_with_video', creditsPerSec: 6 },
+      '720p': { benefitType: 'dreamina_seedance_20_fast_with_video', creditsPerSec: 7 },
+      '1080p': { benefitType: 'dreamina_seedance_20_fast_with_video', creditsPerSec: 13 },
     },
   },
   'seedance-2.0-mini': {
@@ -262,6 +294,8 @@ function estimateGenerationCost({
   model = 'seedance-2.5',
   resolution = '480p',
   duration = 5,
+  hasInputVideo = false,
+  inputVideoDurationSec = 0,
   livePricingIndex = null,
 } = {}) {
   const spec = resolveModelSpec(model);
@@ -270,7 +304,14 @@ function estimateGenerationCost({
   const resKey = normalizeResolutionKey(resolution);
 
   const isLong = Boolean(spec.longVideoThresholdSec && durationSec >= spec.longVideoThresholdSec && spec.longVideoBenefits);
-  const benefitMap = isLong ? spec.longVideoBenefits : spec.benefits;
+  let benefitMap = isLong ? spec.longVideoBenefits : spec.benefits;
+  if (hasInputVideo) {
+    if (isLong && spec.longVideoWithInputVideoBenefits) {
+      benefitMap = spec.longVideoWithInputVideoBenefits;
+    } else if (spec.withInputVideoBenefits) {
+      benefitMap = spec.withInputVideoBenefits;
+    }
+  }
   const tier = benefitMap[resKey];
   if (!tier) {
     const supported = Object.keys(spec.benefits).join(', ');
@@ -290,16 +331,19 @@ function estimateGenerationCost({
     }
   }
 
+  const billedDurationSec = durationSec + (hasInputVideo ? Math.max(0, Math.round(Number(inputVideoDurationSec) || 0)) : 0);
+
   return {
     model: spec.id,
     displayName: spec.displayName,
     modelReqKey: spec.modelReqKey,
     resolution: resKey,
     durationSec,
+    hasInputVideo: Boolean(hasInputVideo),
     benefitType: tier.benefitType,
     unit: 'second',
     creditsPerSecond,
-    creditsRequired: creditsPerSecond * durationSec,
+    creditsRequired: creditsPerSecond * billedDurationSec,
     pricedFrom,
   };
 }

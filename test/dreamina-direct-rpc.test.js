@@ -38,16 +38,17 @@ describe('dreamina-direct-rpc: Signature, Payloads & Direct-RPC Client', () => {
     assert.equal(sg.commerceOrigin, 'https://commerce-api-sg.capcut.com');
   });
 
-  it('builds valid Seedance 2.5 Pro/Flash payloads and rejects empty prompt or unsupported reference images', () => {
+  it('builds valid T2V, First/End Frame, Omni Reference Images/Videos/Audios, Start/End Video & Video Edit payloads', () => {
     assert.throws(
       () => buildGeneratePayload({ prompt: '   ' }),
       (err) => err instanceof DreaminaRpcError && err.code === 'INVALID_PROMPT'
     );
     assert.throws(
       () => buildGeneratePayload({ prompt: 'test', firstFrame: 'https://example.com/a.png' }),
-      (err) => err instanceof DreaminaRpcError && err.code === 'UNSUPPORTED_REFERENCE_IMAGE'
+      (err) => err instanceof DreaminaRpcError && err.code === 'MEDIA_UPLOAD_REQUIRED'
     );
 
+    // 1. Standard T2V
     const pro = buildGeneratePayload({
       prompt: 'Ocean waves at golden hour',
       duration: 4,
@@ -64,6 +65,87 @@ describe('dreamina-direct-rpc: Signature, Payloads & Direct-RPC Client', () => {
 
     const draft = JSON.parse(pro.body.draft_content);
     assert.equal(draft.component_list[0].abilities.gen_video.text_to_video_params.video_gen_inputs[0].duration_ms, 4000);
+
+    // 2. Start + End Frame Interpolation (`first_last_frames`)
+    const flf = buildGeneratePayload({
+      prompt: 'Smooth morph between start and end frame',
+      duration: 5,
+      resolution: '720p',
+      uploadedFirstFrame: { uri: 'tos-us/start.png', width: 1280, height: 720, format: 'png' },
+      uploadedLastFrame: { uri: 'tos-us/end.png', width: 1280, height: 720, format: 'png' },
+    });
+    assert.equal(flf.functionMode, 'first_last_frames');
+    assert.equal(flf.hasReferenceImage, true);
+    assert.equal(flf.hasInputVideo, false);
+    const flfInput = JSON.parse(flf.body.draft_content).component_list[0].abilities.gen_video.text_to_video_params.video_gen_inputs[0];
+    assert.equal(flfInput.first_frame_image.image_uri, 'tos-us/start.png');
+    assert.equal(flfInput.end_frame_image.image_uri, 'tos-us/end.png');
+
+    // 3. Omni Reference (Reference Images + Reference Video + Reference Audio with @tags) -> switches benefit_type!
+    const omni = buildGeneratePayload({
+      prompt: 'Animate @image1 walking with motion from @video1 synced to @audio1',
+      duration: 5,
+      resolution: '720p',
+      uploadedReferenceImages: [{ uri: 'tos-us/hero.png', width: 1024, height: 1024, format: 'png' }],
+      uploadedReferenceVideos: [{ vid: 'v09044g4ref', width: 1280, height: 720, duration: 4, durationMs: 4000 }],
+      uploadedReferenceAudios: [{ vid: 'a09044g4bgm', duration: 5, durationMs: 5000 }],
+    });
+    assert.equal(omni.functionMode, 'omni_reference');
+    assert.equal(omni.hasInputVideo, true);
+    assert.equal(omni.materialCount, 3);
+    assert.equal(omni.benefitType, 'seedance_25_720p_output');
+    const omniDraft = JSON.parse(omni.body.draft_content);
+    assert.ok(omniDraft.min_features.includes('AIGC_Video_UnifiedEdit'));
+    const omniEdit = omniDraft.component_list[0].abilities.gen_video.text_to_video_params.video_gen_inputs[0].unified_edit_input;
+    assert.equal(omniEdit.material_list.length, 3);
+    assert.equal(omniEdit.material_list[0].material_type, 'image');
+    assert.equal(omniEdit.material_list[1].material_type, 'video');
+    assert.equal(omniEdit.material_list[1].video_info.vid, 'v09044g4ref');
+    assert.equal(omniEdit.material_list[2].material_type, 'audio');
+    assert.equal(omniEdit.material_list[2].audio_info.vid, 'a09044g4bgm');
+    assert.ok(omniEdit.meta_list.some((m) => m.meta_type === 'image' && m.material_ref.material_idx === 0));
+    assert.ok(omniEdit.meta_list.some((m) => m.meta_type === 'video' && m.material_ref.material_idx === 1));
+    assert.ok(omniEdit.meta_list.some((m) => m.meta_type === 'audio' && m.material_ref.material_idx === 2));
+
+    // 4. Start Video Continuation (`extend_input`) & Start + End Video Bridge & Edit Video (`edit_input`)
+    const ext = buildGeneratePayload({
+      prompt: 'Continue camera forward into the neon tunnel',
+      duration: 5,
+      resolution: '480p',
+      uploadedStartVideo: { vid: 'v_start_clip', width: 1280, height: 720, duration: 4, durationMs: 4000 },
+    });
+    const extEdit = JSON.parse(ext.body.draft_content).component_list[0].abilities.gen_video.text_to_video_params.video_gen_inputs[0].unified_edit_input;
+    assert.deepEqual(extEdit.extend_input, { enable: true, extend_from_material_idx: 0 });
+    assert.equal(ext.benefitType, 'seedance_25_480p_output');
+
+    const startEnd = buildGeneratePayload({
+      prompt: 'Cinematic whip pan connecting both clips',
+      duration: 5,
+      resolution: '480p',
+      uploadedStartVideo: { vid: 'v_start', width: 1280, height: 720, duration: 3, durationMs: 3000 },
+      uploadedEndVideo: { vid: 'v_end', width: 1280, height: 720, duration: 3, durationMs: 3000 },
+    });
+    const seEdit = JSON.parse(startEnd.body.draft_content).component_list[0].abilities.gen_video.text_to_video_params.video_gen_inputs[0].unified_edit_input;
+    assert.equal(seEdit.material_list.length, 2);
+    assert.equal(seEdit.extend_input, undefined);
+    assert.ok(seEdit.meta_list.some((m) => m.meta_type === 'video' && m.material_ref.material_idx === 0));
+    assert.ok(seEdit.meta_list.some((m) => m.meta_type === 'video' && m.material_ref.material_idx === 1));
+
+    const edited = buildGeneratePayload({
+      prompt: 'Replace the sky with northern lights',
+      duration: 5,
+      resolution: '480p',
+      uploadedEditVideo: { vid: 'v_edit', width: 1280, height: 720, duration: 5, durationMs: 5000 },
+      editStartMs: 1000,
+      editEndMs: 4000,
+    });
+    const edObj = JSON.parse(edited.body.draft_content).component_list[0].abilities.gen_video.text_to_video_params.video_gen_inputs[0].unified_edit_input;
+    assert.deepEqual(edObj.edit_input, {
+      enable: true,
+      edit_from_material_idx: 0,
+      start_timestamp_ms: 1000,
+      end_timestamp_ms: 4000,
+    });
 
     const flash = buildGeneratePayload({ prompt: 'Fast test', model: 'seedance-2.5-flash', duration: 99 });
     assert.equal(flash.modelReqKey, 'dreamina_seedance_45_flash');

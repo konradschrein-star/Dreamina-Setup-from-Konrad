@@ -31,6 +31,7 @@ const {
 const { redact } = require('./lib/egress');
 
 const MAX_BODY_BYTES = 1024 * 1024;
+const MAX_MEDIA_BODY_BYTES = 64 * 1024 * 1024;
 const COOLDOWN_RATE_LIMIT_BASE_MS = 30 * 60 * 1000;
 const COOLDOWN_RATE_LIMIT_MAX_MS = 4 * 60 * 60 * 1000;
 const COOLDOWN_RISK_CHALLENGE_MS = 6 * 60 * 60 * 1000;
@@ -66,13 +67,13 @@ function loadEnvFile(envPath = path.join(process.cwd(), '.env')) {
   }
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
     req.on('data', (chunk) => {
       total += chunk.length;
-      if (total > MAX_BODY_BYTES) {
+      if (total > maxBytes) {
         reject(Object.assign(new Error('Request body too large'), { statusCode: 413 }));
         req.destroy();
         return;
@@ -338,6 +339,9 @@ function mapRpcErrorToHttp(err) {
   switch (err.code) {
     case 'INVALID_PROMPT':
     case 'UNSUPPORTED_REFERENCE_IMAGE':
+    case 'MEDIA_UPLOAD_REQUIRED':
+    case 'TOO_MANY_MATERIALS':
+    case 'VIDEO_DURATION_EXCEEDED':
     case 'UNSUPPORTED_MODEL':
     case 'UNSUPPORTED_RESOLUTION':
       return { status: 400, code: err.code };
@@ -527,6 +531,7 @@ function createApiServer(options = {}) {
       commerceOrigin: account.commerceOrigin || undefined,
       did: account.did || undefined,
       workspaceId: account.workspaceId || undefined,
+      proxyUrl: account.proxy || null,
     });
   }
 
@@ -1146,23 +1151,89 @@ function createApiServer(options = {}) {
         return;
       }
 
-      if (req.method === 'POST' && pathname === '/v1/video/generate') {
-        const body = await readJsonBody(req);
-        if (!body.prompt || typeof body.prompt !== 'string' || !body.prompt.trim()) {
-          sendJson(res, 400, { ok: false, code: 'INVALID_PROMPT', error: 'prompt is required' });
-          return;
-        }
-        if (
-          (Array.isArray(body.referenceImages) && body.referenceImages.length > 0) ||
-          body.firstFrame ||
-          body.lastFrame ||
-          body.imageUrl
-        ) {
+      if (req.method === 'POST' && /^\/v1\/media\/upload-(image|video|audio)$/.test(pathname)) {
+        const kind = pathname.split('upload-')[1];
+        const body = await readJsonBody(req, MAX_MEDIA_BODY_BYTES);
+        const mediaInput = body.input || body.url || body.dataUri || body.filePath || body.base64 || null;
+        if (!mediaInput) {
           sendJson(res, 400, {
             ok: false,
-            code: 'UNSUPPORTED_REFERENCE_IMAGE',
-            error: 'Image-to-video / reference-image upload requires ImageX schema capture; only text-to-video is enabled.',
+            code: 'INVALID_MEDIA',
+            error: `Expected url, dataUri, filePath, base64, or input for ${kind} upload`,
           });
+          return;
+        }
+        const account = store.acquireEligibleAccount(body.accountId || null);
+        if (!account) {
+          sendJson(res, 409, { ok: false, code: 'NO_ELIGIBLE_ACCOUNT', error: 'No eligible Dreamina account available for media upload' });
+          return;
+        }
+        try {
+          const session = await getOrOpenSession(account, {
+            headed: Boolean(body.headed),
+            skipProxyPreflight: Boolean(body.skipProxyPreflight || !account.proxy),
+          });
+          const rpc = buildRpc(account, session);
+          let uploaded;
+          if (kind === 'image') {
+            uploaded = await rpc.uploadImage(mediaInput, { allowLocalFiles: options.allowLocalFiles !== false });
+          } else if (kind === 'video') {
+            uploaded = await rpc.uploadVideo(mediaInput, {
+              allowLocalFiles: options.allowLocalFiles !== false,
+              maxDurationSec: body.maxDurationSec !== undefined ? Number(body.maxDurationSec) : 15,
+            });
+          } else {
+            uploaded = await rpc.uploadAudio(mediaInput, { allowLocalFiles: options.allowLocalFiles !== false });
+          }
+          persistRpcMetadata(account.id, rpc);
+          sendJson(res, 200, { ok: true, accountId: account.id, kind, asset: uploaded });
+        } catch (err) {
+          handleRpcFailure(account.id, err);
+          const mapped = mapRpcErrorToHttp(err);
+          sendJson(res, mapped.status, { ok: false, code: mapped.code, error: redact(err.message || String(err)) });
+        }
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/v1/video/generate') {
+        const body = await readJsonBody(req, MAX_MEDIA_BODY_BYTES);
+        const promptText = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+        const firstFrameInput = body.firstFrame || body.startFrame || body.imageUrl || null;
+        const lastFrameInput = body.lastFrame || body.endFrame || null;
+        const referenceImages = Array.isArray(body.referenceImages) ? body.referenceImages.filter(Boolean) : [];
+        const referenceVideos = Array.isArray(body.referenceVideos) ? body.referenceVideos.filter(Boolean) : [];
+        const referenceAudios = Array.isArray(body.referenceAudios) ? body.referenceAudios.filter(Boolean) : [];
+        const startVideoInput = body.startVideo || body.extendVideo || null;
+        const endVideoInput = body.endVideo || null;
+        const editVideoInput = body.editVideo || null;
+        const hasAnyMedia = Boolean(
+          firstFrameInput ||
+          lastFrameInput ||
+          referenceImages.length > 0 ||
+          referenceVideos.length > 0 ||
+          referenceAudios.length > 0 ||
+          startVideoInput ||
+          endVideoInput ||
+          editVideoInput
+        );
+        const hasInputVideo = Boolean(
+          referenceVideos.length > 0 || startVideoInput || endVideoInput || editVideoInput
+        );
+
+        if (!promptText && !hasAnyMedia) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_PROMPT', error: 'prompt (or reference/frame media) is required' });
+          return;
+        }
+        if (referenceImages.length > 9) {
+          sendJson(res, 400, { ok: false, code: 'TOO_MANY_MATERIALS', error: 'Maximum 9 referenceImages allowed per request' });
+          return;
+        }
+        if (referenceVideos.length + (startVideoInput ? 1 : 0) + (endVideoInput ? 1 : 0) + (editVideoInput ? 1 : 0) > 3) {
+          sendJson(res, 400, { ok: false, code: 'TOO_MANY_MATERIALS', error: 'Maximum 3 input videos allowed per request' });
+          return;
+        }
+        if (referenceAudios.length > 3) {
+          sendJson(res, 400, { ok: false, code: 'TOO_MANY_MATERIALS', error: 'Maximum 3 referenceAudios allowed per request' });
           return;
         }
 
@@ -1170,6 +1241,7 @@ function createApiServer(options = {}) {
           model: body.model || 'seedance-2.5',
           resolution: body.resolution || '480p',
           duration: body.duration || 5,
+          hasInputVideo,
         });
 
         let lease;
@@ -1178,7 +1250,7 @@ function createApiServer(options = {}) {
             accountId: body.accountId || null,
             accountIds: Array.isArray(body.accountIds) ? body.accountIds : null,
             ownerId: body.ownerId || null,
-            prompt: body.prompt.trim(),
+            prompt: promptText,
             model: cost.model,
             modelReqKey: cost.modelReqKey,
             resolution: cost.resolution,
@@ -1222,7 +1294,7 @@ function createApiServer(options = {}) {
           });
           const rpc = buildRpc(account, session);
           const submitted = await rpc.submitVideoGeneration({
-            prompt: body.prompt.trim(),
+            prompt: promptText,
             duration: cost.durationSec,
             resolution: cost.resolution,
             aspectRatio: body.aspectRatio,
@@ -1230,6 +1302,18 @@ function createApiServer(options = {}) {
             seed: body.seed,
             enableUnlimited: Boolean(body.enableUnlimited),
             workspaceId: body.workspaceId,
+            functionMode: body.functionMode,
+            firstFrame: firstFrameInput,
+            lastFrame: lastFrameInput,
+            referenceImages,
+            referenceVideos,
+            referenceAudios,
+            startVideo: startVideoInput,
+            endVideo: endVideoInput,
+            editVideo: editVideoInput,
+            editStartMs: body.editStartMs,
+            editEndMs: body.editEndMs,
+            allowLocalFiles: options.allowLocalFiles !== false,
           });
           persistRpcMetadata(account.id, rpc);
 

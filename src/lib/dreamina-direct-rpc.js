@@ -17,6 +17,7 @@ const path = require('node:path');
 const tls = require('node:tls');
 
 const { estimateGenerationCost, indexLiveBenefitPricing } = require('./dreamina-pricing');
+const { uploadImageToDreamina, uploadVodMediaToDreamina } = require('./dreamina-uploader');
 const { parseHttpResponse } = require('./egress');
 const { startLocalProxyRelay } = require('./local-proxy-relay');
 
@@ -131,29 +132,269 @@ function buildDreaminaHeaders(pathname, opts = {}) {
   return headers;
 }
 
+function buildDaImageResource(uploaded) {
+  if (!uploaded) return undefined;
+  const uri = String(uploaded.imageUri || uploaded.image_uri || uploaded.uri || '');
+  if (!uri) return undefined;
+  return {
+    type: 'image',
+    id: crypto.randomUUID(),
+    source_from: 'upload',
+    platform_type: 1,
+    name: '',
+    image_uri: uri,
+    uri,
+    width: Number(uploaded.width) || 0,
+    height: Number(uploaded.height) || 0,
+    format: String(uploaded.format || ''),
+  };
+}
+
+function buildDaVideoResource(uploaded) {
+  if (!uploaded || !uploaded.vid) return undefined;
+  const durMs = Number(uploaded.durationMs) || Math.round((Number(uploaded.duration) || 0) * 1000);
+  return {
+    type: 'video',
+    id: crypto.randomUUID(),
+    source_from: 'upload',
+    name: '',
+    vid: String(uploaded.vid),
+    fps: Number(uploaded.fps) || 0,
+    width: Number(uploaded.width) || 0,
+    height: Number(uploaded.height) || 0,
+    duration: durMs,
+  };
+}
+
+function buildDaAudioResource(uploaded) {
+  if (!uploaded || !uploaded.vid) return undefined;
+  const durMs = Number(uploaded.durationMs) || Math.round((Number(uploaded.duration) || 0) * 1000);
+  return {
+    type: 'audio',
+    id: crypto.randomUUID(),
+    source_from: 'upload',
+    name: '',
+    vid: String(uploaded.vid),
+    duration: durMs,
+  };
+}
+
 /**
- * Builds the verified `POST /mweb/v1/aigc_draft/generate` JSON body across supported Dreamina models.
+ * Parses an Omni Reference prompt containing `@image1` / `@video1` / `@audio1`
+ * (or `@image_file_1`, `@start_video`, `@end_video`, etc.) into Dreamina's
+ * alternating `meta_list` structure referencing `material_list` indices.
+ */
+function parseOmniPromptToMetaList(prompt, materialEntries = []) {
+  const cleanPrompt = String(prompt || '').trim();
+  const aliasMap = new Map();
+  let imgSeq = 0;
+  let vidSeq = 0;
+  let audSeq = 0;
+
+  for (const entry of materialEntries) {
+    if (entry.type === 'image') {
+      imgSeq += 1;
+      for (const k of [`image${imgSeq}`, `image_${imgSeq}`, `image_file_${imgSeq}`, `img${imgSeq}`]) {
+        aliasMap.set(k.toLowerCase(), entry);
+      }
+      if (imgSeq === 1) aliasMap.set('image_file', entry);
+    } else if (entry.type === 'video') {
+      vidSeq += 1;
+      for (const k of [`video${vidSeq}`, `video_${vidSeq}`, `video_file_${vidSeq}`, `vid${vidSeq}`]) {
+        aliasMap.set(k.toLowerCase(), entry);
+      }
+      if (vidSeq === 1) aliasMap.set('video_file', entry);
+    } else if (entry.type === 'audio') {
+      audSeq += 1;
+      for (const k of [`audio${audSeq}`, `audio_${audSeq}`, `audio_file_${audSeq}`]) {
+        aliasMap.set(k.toLowerCase(), entry);
+      }
+      if (audSeq === 1) aliasMap.set('audio_file', entry);
+    }
+    if (entry.role) {
+      aliasMap.set(String(entry.role).toLowerCase(), entry);
+    }
+  }
+
+  const keys = Array.from(aliasMap.keys())
+    .sort((a, b) => b.length - a.length)
+    .map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+
+  const metaList = [];
+  let matchedAnyRef = false;
+
+  if (keys.length > 0 && cleanPrompt) {
+    const re = new RegExp(`@(${keys.join('|')})\\b`, 'gi');
+    let lastIdx = 0;
+    let m;
+    while ((m = re.exec(cleanPrompt)) !== null) {
+      if (m.index > lastIdx) {
+        metaList.push({ meta_type: 'text', text: cleanPrompt.slice(lastIdx, m.index) });
+      }
+      const entry = aliasMap.get(m[1].toLowerCase());
+      if (entry) {
+        matchedAnyRef = true;
+        metaList.push({
+          meta_type: entry.type,
+          text: '',
+          material_ref: { material_idx: entry.idx },
+        });
+      }
+      lastIdx = re.lastIndex;
+    }
+    if (lastIdx < cleanPrompt.length) {
+      metaList.push({ meta_type: 'text', text: cleanPrompt.slice(lastIdx) });
+    }
+  }
+
+  if (!matchedAnyRef) {
+    // Auto-anchor explicit start_video / end_video roles when user wrote a plain prompt without @tags
+    const startEntry = materialEntries.find((e) => e.role === 'start_video');
+    const endEntry = materialEntries.find((e) => e.role === 'end_video');
+    if (startEntry && endEntry) {
+      return [
+        { meta_type: 'text', text: 'Smoothly transition from ' },
+        { meta_type: 'video', text: '', material_ref: { material_idx: startEntry.idx } },
+        { meta_type: 'text', text: ' as the start video to ' },
+        { meta_type: 'video', text: '', material_ref: { material_idx: endEntry.idx } },
+        { meta_type: 'text', text: cleanPrompt ? ` as the end video. ${cleanPrompt}` : ' as the end video.' },
+      ];
+    }
+    if (endEntry) {
+      return [
+        { meta_type: 'text', text: cleanPrompt ? `${cleanPrompt} Ending seamlessly into ` : 'Lead seamlessly into ' },
+        { meta_type: 'video', text: '', material_ref: { material_idx: endEntry.idx } },
+        { meta_type: 'text', text: ' as the end video.' },
+      ];
+    }
+    if (metaList.length === 0 && cleanPrompt) {
+      metaList.push({ meta_type: 'text', text: cleanPrompt });
+    }
+  }
+
+  return metaList;
+}
+
+/**
+ * Builds the verified `POST /mweb/v1/aigc_draft/generate` JSON body across:
+ *   - Text-to-Video
+ *   - First Frame / End Frame / Start + End Frame Interpolation (`first_last_frames`)
+ *   - Omni Reference (`unified_edit_input`: reference images, reference videos,
+ *     reference audios, start/extend video, end video, start+end video, video edit)
  */
 function buildGeneratePayload(params = {}) {
-  if (
-    (Array.isArray(params.referenceImages) && params.referenceImages.length > 0) ||
-    params.firstFrame ||
-    params.lastFrame ||
-    params.imageUrl
-  ) {
+  const prompt = String(params.prompt || '').trim();
+  const uploadedFirstFrame = params.uploadedFirstFrame || null;
+  const uploadedLastFrame = params.uploadedLastFrame || null;
+  const uploadedReferenceImages = Array.isArray(params.uploadedReferenceImages) ? params.uploadedReferenceImages : [];
+  const uploadedReferenceVideos = Array.isArray(params.uploadedReferenceVideos) ? params.uploadedReferenceVideos : [];
+  const uploadedReferenceAudios = Array.isArray(params.uploadedReferenceAudios) ? params.uploadedReferenceAudios : [];
+  const uploadedStartVideo = params.uploadedStartVideo || null;
+  const uploadedEndVideo = params.uploadedEndVideo || null;
+  const uploadedEditVideo = params.uploadedEditVideo || null;
+
+  // Fail closed if raw (un-uploaded) media URLs were passed directly to pure payload builder
+  const hasRawUnuploadedMedia =
+    (!uploadedFirstFrame && Boolean(params.firstFrame || params.startFrame || params.imageUrl)) ||
+    (!uploadedLastFrame && Boolean(params.lastFrame || params.endFrame)) ||
+    (uploadedReferenceImages.length === 0 && Array.isArray(params.referenceImages) && params.referenceImages.length > 0) ||
+    (uploadedReferenceVideos.length === 0 && Array.isArray(params.referenceVideos) && params.referenceVideos.length > 0) ||
+    (uploadedReferenceAudios.length === 0 && Array.isArray(params.referenceAudios) && params.referenceAudios.length > 0) ||
+    (!uploadedStartVideo && Boolean(params.startVideo || params.extendVideo)) ||
+    (!uploadedEndVideo && Boolean(params.endVideo)) ||
+    (!uploadedEditVideo && Boolean(params.editVideo));
+
+  if (hasRawUnuploadedMedia) {
     throw new DreaminaRpcError(
-      'UNSUPPORTED_REFERENCE_IMAGE',
-      'Image-to-video / reference-image upload is not enabled yet until verified ImageX upload token schema is wired.'
+      'MEDIA_UPLOAD_REQUIRED',
+      'Raw media inputs must be uploaded first via rpc.submitVideoGeneration() or rpc.uploadImage()/uploadVideo()/uploadAudio().'
     );
   }
-  const prompt = String(params.prompt || '').trim();
-  if (!prompt) {
+
+  const hasOmniMaterials =
+    uploadedReferenceImages.length > 0 ||
+    uploadedReferenceVideos.length > 0 ||
+    uploadedReferenceAudios.length > 0 ||
+    Boolean(uploadedStartVideo) ||
+    Boolean(uploadedEndVideo) ||
+    Boolean(uploadedEditVideo) ||
+    params.functionMode === 'omni_reference';
+
+  const hasFrameImages = Boolean(uploadedFirstFrame || uploadedLastFrame);
+
+  if (!prompt && !hasFrameImages && !hasOmniMaterials) {
     throw new DreaminaRpcError('INVALID_PROMPT', 'prompt must be a non-empty string');
   }
+
+  // Assemble Omni material_list when any reference/video/audio material is present
+  const materialList = [];
+  const materialEntries = [];
+  const materialTypes = [];
+  let totalInputVideoDurationSec = 0;
+  let extendFromIdx = null;
+  let editFromIdx = null;
+
+  if (hasOmniMaterials) {
+    for (const img of uploadedReferenceImages) {
+      const info = buildDaImageResource(img);
+      if (!info) continue;
+      const idx = materialList.length;
+      materialList.push({ type: '', id: crypto.randomUUID(), material_type: 'image', image_info: info });
+      materialEntries.push({ idx, type: 'image', role: img.role || null });
+      materialTypes.push(1);
+    }
+
+    const pushVideo = (vidObj, role = null) => {
+      const info = buildDaVideoResource(vidObj);
+      if (!info) return null;
+      const idx = materialList.length;
+      materialList.push({ type: '', id: crypto.randomUUID(), material_type: 'video', video_info: info });
+      materialEntries.push({ idx, type: 'video', role: role || vidObj.role || null });
+      materialTypes.push(2);
+      totalInputVideoDurationSec += Number(vidObj.duration) || (Number(info.duration) / 1000) || 0;
+      return idx;
+    };
+
+    if (uploadedStartVideo) {
+      const idx = pushVideo(uploadedStartVideo, 'start_video');
+      if (idx !== null && !uploadedEndVideo) {
+        extendFromIdx = idx;
+      }
+    }
+    if (uploadedEndVideo) {
+      pushVideo(uploadedEndVideo, 'end_video');
+    }
+    if (uploadedEditVideo) {
+      editFromIdx = pushVideo(uploadedEditVideo, 'edit_video');
+    }
+    for (const vid of uploadedReferenceVideos) {
+      pushVideo(vid, vid.role || null);
+    }
+
+    for (const aud of uploadedReferenceAudios) {
+      const info = buildDaAudioResource(aud);
+      if (!info) continue;
+      const idx = materialList.length;
+      materialList.push({ type: '', id: crypto.randomUUID(), material_type: 'audio', audio_info: info });
+      materialEntries.push({ idx, type: 'audio', role: aud.role || null });
+      materialTypes.push(3);
+    }
+  }
+
+  const hasInputVideo = materialTypes.includes(2);
+  const hasReferenceImage = hasFrameImages || materialTypes.includes(1);
+  const functionMode = hasOmniMaterials
+    ? 'omni_reference'
+    : hasFrameImages
+    ? 'first_last_frames'
+    : 'omni_reference';
+
   const cost = estimateGenerationCost({
     model: params.model || 'seedance-2.5',
     resolution: params.resolution || '480p',
     duration: params.duration || 5,
+    hasInputVideo,
+    inputVideoDurationSec: totalInputVideoDurationSec,
     livePricingIndex: params.livePricingIndex || null,
   });
   const durationSec = cost.durationSec;
@@ -166,7 +407,7 @@ function buildGeneratePayload(params = {}) {
   const submitGroupId = crypto.randomUUID();
   const draftId = crypto.randomUUID();
   const mainComponentId = crypto.randomUUID();
-  const seed = Number.isInteger(params.seed) ? params.seed : (crypto.randomInt(100_000_000, 2_147_000_000));
+  const seed = Number.isInteger(params.seed) ? params.seed : crypto.randomInt(100_000_000, 2_147_000_000);
   const nowMsStr = String(Date.now());
 
   const sceneOptions = [
@@ -177,11 +418,11 @@ function buildGeneratePayload(params = {}) {
       modelReqKey,
       videoDuration: durationSec,
       batchNumber: 1,
-      inputVideoDuration: 0,
+      inputVideoDuration: hasInputVideo ? Math.round(totalInputVideoDurationSec) : 0,
       chargeInputVideoDuration: true,
-      isLongVideo: false,
-      hasInputVideo: false,
-      hasReferenceImage: false,
+      isLongVideo: durationSec >= 16,
+      hasInputVideo,
+      hasReferenceImage,
       useSeedanceFast5sFreeTrial: false,
       reportParams: {
         enterSource: 'generate',
@@ -190,7 +431,7 @@ function buildGeneratePayload(params = {}) {
         useVipFunctionDetailsReporterHoc: true,
         cashierBusinessExtra: {},
       },
-      materialTypes: [],
+      materialTypes,
       enableUnlimited: Boolean(params.enableUnlimited),
     },
   ];
@@ -204,8 +445,8 @@ function buildGeneratePayload(params = {}) {
     hasTrimmedMaterial: 0,
     hasCroppedMaterial: 0,
     promptType: 'original_prompt',
-    functionMode: 'omni_reference',
-    generatorFeature: 'omniReference',
+    functionMode,
+    generatorFeature: functionMode === 'first_last_frames' ? 'firstLastFrames' : 'omniReference',
     sceneOptions: JSON.stringify(sceneOptions),
     batchNumber: 1,
     submitGroupId,
@@ -213,11 +454,58 @@ function buildGeneratePayload(params = {}) {
   };
   const metricsExtra = JSON.stringify(metricsExtraObj);
 
+  const videoGenInput = {
+    type: '',
+    id: crypto.randomUUID(),
+    min_version: hasOmniMaterials ? '3.3.9' : '3.0.5',
+    prompt: hasOmniMaterials ? '' : prompt,
+    video_mode: 2,
+    fps: 24,
+    duration_ms: durationSec * 1000,
+    resolution,
+    idip_meta_list: [],
+  };
+
+  if (uploadedFirstFrame) {
+    videoGenInput.first_frame_image = buildDaImageResource(uploadedFirstFrame);
+  }
+  if (uploadedLastFrame) {
+    videoGenInput.end_frame_image = buildDaImageResource(uploadedLastFrame);
+  }
+
+  if (hasOmniMaterials) {
+    const unifiedEditInput = {
+      type: '',
+      id: crypto.randomUUID(),
+      material_list: materialList,
+      meta_list: parseOmniPromptToMetaList(prompt, materialEntries),
+    };
+    if (extendFromIdx !== null) {
+      unifiedEditInput.extend_input = {
+        enable: true,
+        extend_from_material_idx: extendFromIdx,
+      };
+    }
+    if (editFromIdx !== null) {
+      unifiedEditInput.edit_input = {
+        enable: true,
+        edit_from_material_idx: editFromIdx,
+        ...(Number.isFinite(Number(params.editStartMs)) ? { start_timestamp_ms: Math.max(0, Math.round(Number(params.editStartMs))) } : {}),
+        ...(Number.isFinite(Number(params.editEndMs)) ? { end_timestamp_ms: Math.max(0, Math.round(Number(params.editEndMs))) } : {}),
+      };
+    }
+    videoGenInput.unified_edit_input = unifiedEditInput;
+  }
+
+  const minFeatures = hasOmniMaterials
+    ? ['AIGC_Video_UnifiedEdit', 'AIGC_Video_Seedance25ResultAction']
+    : ['AIGC_Video_Seedance25ResultAction'];
+
   const draftContentObj = {
     type: 'draft',
     id: draftId,
-    min_version: '3.0.5',
-    min_features: ['AIGC_Video_Seedance25ResultAction'],
+    min_version: hasOmniMaterials ? '3.3.9' : '3.0.5',
+    min_features: minFeatures,
     is_from_tsn: true,
     version: DREAMINA_DA_VERSION,
     main_component_id: mainComponentId,
@@ -245,19 +533,7 @@ function buildGeneratePayload(params = {}) {
             text_to_video_params: {
               type: '',
               id: crypto.randomUUID(),
-              video_gen_inputs: [
-                {
-                  type: '',
-                  id: crypto.randomUUID(),
-                  min_version: '3.0.5',
-                  prompt,
-                  video_mode: 2,
-                  fps: 24,
-                  duration_ms: durationSec * 1000,
-                  resolution,
-                  idip_meta_list: [],
-                },
-              ],
+              video_gen_inputs: [videoGenInput],
               video_aspect_ratio: aspectRatio,
               seed,
               model_req_key: modelReqKey,
@@ -296,6 +572,10 @@ function buildGeneratePayload(params = {}) {
     model: cost.model,
     modelReqKey,
     benefitType,
+    functionMode,
+    hasInputVideo,
+    hasReferenceImage,
+    materialCount: materialList.length,
     estimatedCredits: params.enableUnlimited ? 0 : cost.creditsRequired,
     creditsPerSecond: cost.creditsPerSecond,
     body: {
@@ -431,6 +711,8 @@ class DreaminaDirectRpc {
     this._pinnedRegion = Boolean(options.region);
     this.did = options.did || null;
     this.workspaceId = options.workspaceId || null;
+    this.proxyUrl = options.proxyUrl || null;
+    this.uploadHttpRequest = typeof options.uploadHttpRequest === 'function' ? options.uploadHttpRequest : null;
     this.platformOs = normalizeDreaminaOsQuery(
       options.os || options.session?._spec?.platform || options.session?.platform || process.platform
     );
@@ -596,21 +878,191 @@ class DreaminaDirectRpc {
     return id;
   }
 
+  /**
+   * Fetches a short-lived ByteDance STS upload token via the signed browser tab.
+   * `scene = 2` -> ImageX (images), `scene = 1` -> VOD (videos & audios).
+   */
+  async getUploadToken(scene = 2) {
+    const json = await this._postJson(
+      'mweb',
+      '/mweb/v1/get_upload_token',
+      {},
+      { scene: Number(scene) || 2 },
+      'get_upload_token'
+    );
+    return json.data || {};
+  }
+
+  async uploadImage(input, opts = {}) {
+    return uploadImageToDreamina({
+      rpc: this,
+      input,
+      proxyUrl: opts.proxyUrl !== undefined ? opts.proxyUrl : this.proxyUrl,
+      allowLocalFiles: opts.allowLocalFiles !== false,
+      allowPrivateUrls: Boolean(opts.allowPrivateUrls),
+      fetchImpl: opts.fetchImpl || null,
+      httpRequest: opts.httpRequest || this.uploadHttpRequest,
+    });
+  }
+
+  async uploadVideo(input, opts = {}) {
+    return uploadVodMediaToDreamina({
+      rpc: this,
+      input,
+      fileType: 'video',
+      maxDurationSec: opts.maxDurationSec !== undefined ? opts.maxDurationSec : 15,
+      proxyUrl: opts.proxyUrl !== undefined ? opts.proxyUrl : this.proxyUrl,
+      allowLocalFiles: opts.allowLocalFiles !== false,
+      allowPrivateUrls: Boolean(opts.allowPrivateUrls),
+      fetchImpl: opts.fetchImpl || null,
+      httpRequest: opts.httpRequest || this.uploadHttpRequest,
+    });
+  }
+
+  async uploadAudio(input, opts = {}) {
+    return uploadVodMediaToDreamina({
+      rpc: this,
+      input,
+      fileType: 'audio',
+      maxDurationSec: 0,
+      proxyUrl: opts.proxyUrl !== undefined ? opts.proxyUrl : this.proxyUrl,
+      allowLocalFiles: opts.allowLocalFiles !== false,
+      allowPrivateUrls: Boolean(opts.allowPrivateUrls),
+      fetchImpl: opts.fetchImpl || null,
+      httpRequest: opts.httpRequest || this.uploadHttpRequest,
+    });
+  }
+
   async submitVideoGeneration(params = {}) {
     if (!this.workspaceId && !params.workspaceId) {
       await this.createWorkspace().catch(() => null);
     }
+
+    const uploadOpts = {
+      proxyUrl: params.proxyUrl !== undefined ? params.proxyUrl : this.proxyUrl,
+      allowLocalFiles: params.allowLocalFiles !== false,
+      allowPrivateUrls: Boolean(params.allowPrivateUrls),
+      fetchImpl: params.fetchImpl || null,
+      httpRequest: params.uploadHttpRequest || this.uploadHttpRequest,
+    };
+    const uploadGapMs = params.uploadGapMs !== undefined ? Math.max(0, Number(params.uploadGapMs) || 0) : 600;
+    let uploadedCount = 0;
+    const paceUpload = async () => {
+      if (uploadedCount > 0 && uploadGapMs > 0) {
+        const jitter = crypto.randomInt(0, Math.max(1, Math.round(uploadGapMs * 0.5)));
+        await new Promise((r) => setTimeout(r, uploadGapMs + jitter));
+      }
+      uploadedCount += 1;
+    };
+
+    const rawFirstFrame = params.firstFrame || params.startFrame || params.imageUrl || null;
+    const rawLastFrame = params.lastFrame || params.endFrame || null;
+    const rawRefImages = Array.isArray(params.referenceImages) ? params.referenceImages.filter(Boolean) : [];
+    const rawRefVideos = Array.isArray(params.referenceVideos) ? params.referenceVideos.filter(Boolean) : [];
+    const rawRefAudios = Array.isArray(params.referenceAudios) ? params.referenceAudios.filter(Boolean) : [];
+    const rawStartVideo = params.startVideo || params.extendVideo || null;
+    const rawEndVideo = params.endVideo || null;
+    const rawEditVideo = params.editVideo || null;
+
+    if (rawRefImages.length > 9) {
+      throw new DreaminaRpcError('TOO_MANY_MATERIALS', 'Dreamina supports up to 9 referenceImages per generation.');
+    }
+    const totalVideoInputs = rawRefVideos.length + (rawStartVideo ? 1 : 0) + (rawEndVideo ? 1 : 0) + (rawEditVideo ? 1 : 0);
+    if (totalVideoInputs > 3) {
+      throw new DreaminaRpcError('TOO_MANY_MATERIALS', 'Dreamina supports up to 3 input videos per generation.');
+    }
+    if (rawRefAudios.length > 3) {
+      throw new DreaminaRpcError('TOO_MANY_MATERIALS', 'Dreamina supports up to 3 referenceAudios per generation.');
+    }
+
+    let uploadedFirstFrame = params.uploadedFirstFrame || null;
+    if (!uploadedFirstFrame && rawFirstFrame) {
+      await paceUpload();
+      uploadedFirstFrame = await this.uploadImage(rawFirstFrame, uploadOpts);
+    }
+
+    let uploadedLastFrame = params.uploadedLastFrame || null;
+    if (!uploadedLastFrame && rawLastFrame) {
+      await paceUpload();
+      uploadedLastFrame = await this.uploadImage(rawLastFrame, uploadOpts);
+    }
+
+    const uploadedReferenceImages = Array.isArray(params.uploadedReferenceImages)
+      ? params.uploadedReferenceImages.slice()
+      : [];
+    if (uploadedReferenceImages.length === 0 && rawRefImages.length > 0) {
+      for (const item of rawRefImages) {
+        await paceUpload();
+        uploadedReferenceImages.push(await this.uploadImage(item, uploadOpts));
+      }
+    }
+
+    let totalInputVideoSec = 0;
+    const uploadCheckedVideo = async (rawItem) => {
+      await paceUpload();
+      const res = await this.uploadVideo(rawItem, uploadOpts);
+      totalInputVideoSec += Number(res.duration) || 0;
+      if (totalInputVideoSec > 15.05) {
+        throw new DreaminaRpcError(
+          'VIDEO_DURATION_EXCEEDED',
+          `Total input video duration (${totalInputVideoSec.toFixed(2)}s) exceeds Dreamina's 15s limit.`
+        );
+      }
+      return res;
+    };
+
+    let uploadedStartVideo = params.uploadedStartVideo || null;
+    if (!uploadedStartVideo && rawStartVideo) {
+      uploadedStartVideo = await uploadCheckedVideo(rawStartVideo);
+    }
+    let uploadedEndVideo = params.uploadedEndVideo || null;
+    if (!uploadedEndVideo && rawEndVideo) {
+      uploadedEndVideo = await uploadCheckedVideo(rawEndVideo);
+    }
+    let uploadedEditVideo = params.uploadedEditVideo || null;
+    if (!uploadedEditVideo && rawEditVideo) {
+      uploadedEditVideo = await uploadCheckedVideo(rawEditVideo);
+    }
+
+    const uploadedReferenceVideos = Array.isArray(params.uploadedReferenceVideos)
+      ? params.uploadedReferenceVideos.slice()
+      : [];
+    if (uploadedReferenceVideos.length === 0 && rawRefVideos.length > 0) {
+      for (const item of rawRefVideos) {
+        uploadedReferenceVideos.push(await uploadCheckedVideo(item));
+      }
+    }
+
+    const uploadedReferenceAudios = Array.isArray(params.uploadedReferenceAudios)
+      ? params.uploadedReferenceAudios.slice()
+      : [];
+    if (uploadedReferenceAudios.length === 0 && rawRefAudios.length > 0) {
+      for (const item of rawRefAudios) {
+        await paceUpload();
+        uploadedReferenceAudios.push(await this.uploadAudio(item, uploadOpts));
+      }
+    }
+
     const built = buildGeneratePayload({
       ...params,
+      uploadedFirstFrame,
+      uploadedLastFrame,
+      uploadedReferenceImages,
+      uploadedReferenceVideos,
+      uploadedReferenceAudios,
+      uploadedStartVideo,
+      uploadedEndVideo,
+      uploadedEditVideo,
       workspaceId: params.workspaceId || this.workspaceId,
       did: this.did,
       livePricingIndex: params.livePricingIndex || this._livePricingIndex || null,
     });
 
+    const generateType = built.hasInputVideo ? 'v2v' : built.hasReferenceImage ? 'i2v' : 't2v';
     const babiParam = JSON.stringify({
       feature_entrance: 'makesame',
-      feature_entrance_detail: 'makesame-text_to_video',
-      feature_key: 'text_to_video',
+      feature_entrance_detail: `makesame-${generateType === 't2v' ? 'text_to_video' : 'image_to_video'}`,
+      feature_key: generateType === 't2v' ? 'text_to_video' : 'image_to_video',
       scenario: 'image_video_generation',
       edit_type: 'gstream',
       tool_id: 'gstream_manual',
@@ -620,7 +1072,7 @@ class DreaminaDirectRpc {
       template_id: '',
       scene_lv1: 'tool',
       scene_lv2: 'tool_video',
-      extra_param: { model_id: built.modelReqKey, generate_type: 't2v' },
+      extra_param: { model_id: built.modelReqKey, generate_type: generateType },
     });
 
     const json = await this._postJson(
@@ -650,6 +1102,10 @@ class DreaminaDirectRpc {
       model: built.model,
       modelReqKey: built.modelReqKey,
       benefitType: built.benefitType,
+      functionMode: built.functionMode,
+      hasInputVideo: built.hasInputVideo,
+      hasReferenceImage: built.hasReferenceImage,
+      materialCount: built.materialCount,
       estimatedCredits: built.estimatedCredits,
     };
   }
@@ -812,6 +1268,10 @@ module.exports = {
   resolveRegionalEndpoints,
   computeDreaminaSignHeader,
   buildDreaminaHeaders,
+  buildDaImageResource,
+  buildDaVideoResource,
+  buildDaAudioResource,
+  parseOmniPromptToMetaList,
   buildGeneratePayload,
   classifyDreaminaResponse,
   extractVideoResultFromHistoryEntry,

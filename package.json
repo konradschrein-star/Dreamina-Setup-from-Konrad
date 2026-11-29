@@ -1,6 +1,6 @@
 {
   "name": "seedance-dreamina-api-project",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Standalone Seedance 2.5 Dreamina API service powered by Zero-CDP AliasMode Chromium 155 and MV3 Direct-RPC.",
   "engines": {
@@ -9,7 +9,7 @@
   "scripts": {
     "start": "node src/server.js",
     "test": "node --test \"test/*.test.js\"",
-    "check": "node --check src/server.js && node --check src/lib/aliasmode-launch.js && node --check src/lib/dreamina-auth.js && node --check src/lib/dreamina-bridge-host.js && node --check src/lib/dreamina-direct-rpc.js && node --check src/lib/dreamina-pricing.js && node --check src/lib/job-ledger.js && node --check src/lib/local-proxy-relay.js && node --check src/lib/proxy-pool.js && node --check src/lib/secrets.js && node --check scripts/dreamina-login.js && node --check scripts/dreamina-capture-session.js && node --test \"test/*.test.js\"",
+    "check": "node --check src/server.js && node --check src/lib/aliasmode-launch.js && node --check src/lib/dreamina-auth.js && node --check src/lib/dreamina-bridge-host.js && node --check src/lib/dreamina-direct-rpc.js && node --check src/lib/dreamina-pricing.js && node --check src/lib/dreamina-uploader.js && node --check src/lib/job-ledger.js && node --check src/lib/local-proxy-relay.js && node --check src/lib/proxy-pool.js && node --check src/lib/secrets.js && node --check scripts/dreamina-login.js && node --check scripts/dreamina-capture-session.js && node --test \"test/*.test.js\"",
     "capture": "node scripts/dreamina-capture-session.js"
   }
 }
