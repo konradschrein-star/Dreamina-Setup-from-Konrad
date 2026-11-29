@@ -46,9 +46,12 @@ npm run check
 All syntax checks and `node --test` suites must exit `0` before starting the server.
 
 ### 5. Connect the User's Dreamina Account
-**ALWAYS prefer Option A (Manual Headed Login)** so the user logs in like a normal human with zero synthetic form clicks. Only use Option B if running unattended on a remote VPS with a dedicated residential/ISP IP.
-
-- **Option A — Desktop / Headed Manual Session Capture (Strongly Recommended):**
+Ask the user which backend they want:
+- **Option 0 (Lowest Risk — Official `dreamina-canvas` CLI Backend, v0.4.0):** Best for risk-averse users with an eligible paid/Advanced Dreamina subscription who want zero browser automation:
+  1. Install the official CLI (`curl -fsSL https://dreamina.capcut.com/canvas-cli/install.sh | bash` on macOS/Linux, `irm https://dreamina.capcut.com/canvas-cli/install.ps1 | iex` on Windows PowerShell).
+  2. Set `DREAMINA_BACKEND=canvas-cli` in `.env`.
+  3. Run `npm run cli-login` (or call `POST /v1/cli/auth/login` + `POST /v1/cli/auth/wait`) to complete official OAuth Device Flow and auto-register the account with zero Chromium.
+- **Option A — Desktop / Headed Manual Session Capture (`browser` backend, works on any Dreamina tier):**
   ```bash
   node scripts/dreamina-capture-session.js --profile dreamina_01 --country US --headed
   ```

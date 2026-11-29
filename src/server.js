@@ -16,6 +16,7 @@ const path = require('node:path');
 const { DreaminaBridgeSession } = require('./lib/dreamina-bridge-host');
 const { loginDreaminaAccount } = require('./lib/dreamina-auth');
 const { DreaminaDirectRpc, DreaminaRpcError } = require('./lib/dreamina-direct-rpc');
+const { DreaminaCanvasCliDriver, resolveCanvasCliBinary } = require('./lib/dreamina-canvas-cli-driver');
 const { isBlockedPrivateHost } = require('./lib/dreamina-uploader');
 const { listSupportedModels, estimateGenerationCost } = require('./lib/dreamina-pricing');
 const { computeAccountDispatchJitterMs } = require('./lib/fingerprint-guard');
@@ -181,6 +182,9 @@ function sanitizeAccountPublic(acc) {
   return {
     id: acc.id,
     ownerId: acc.ownerId || 'operator',
+    backend: acc.backend || 'browser',
+    cliProfile: acc.cliProfile || null,
+    cliProjectId: acc.cliProjectId || null,
     email: acc.email || null,
     accountUid: acc.accountUid || null,
     proxyCountry: acc.proxyCountry || null,
@@ -334,6 +338,9 @@ class DreaminaAccountStore {
         ...existing,
         id,
         ownerId: raw.ownerId ?? existing.ownerId ?? 'operator',
+        backend: raw.backend ?? existing.backend ?? 'browser',
+        cliProfile: raw.cliProfile ?? existing.cliProfile ?? null,
+        cliProjectId: raw.cliProjectId ?? existing.cliProjectId ?? null,
         email: raw.email ?? existing.email ?? null,
         accountUid: raw.accountUid ?? existing.accountUid ?? null,
         proxy: raw.proxy ?? existing.proxy ?? null,
@@ -429,7 +436,10 @@ function mapRpcErrorToHttp(err) {
     case 'ACCOUNT_BANNED':
     case 'RISK_CHALLENGE':
     case 'FINGERPRINT_AUDIT_FAILED':
+    case 'VIP_MEMBERSHIP_REQUIRED':
       return { status: 403, code: err.code };
+    case 'CLI_NOT_INSTALLED':
+      return { status: 503, code: err.code };
     case 'NO_ELIGIBLE_ACCOUNT':
       return { status: Number(err.statusCode) || 409, code: err.code };
     case 'POLL_TIMEOUT':
@@ -508,6 +518,29 @@ function createApiServer(options = {}) {
   const webhookRetryDelayMs =
     options.webhookRetryDelayMs !== undefined ? Math.max(0, Number(options.webhookRetryDelayMs) || 0) : 1000;
   const webhookFetch = typeof options.webhookFetch === 'function' ? options.webhookFetch : fetch;
+  const defaultBackend =
+    String(options.backend || process.env.DREAMINA_BACKEND || 'browser').trim().toLowerCase() === 'canvas-cli'
+      ? 'canvas-cli'
+      : 'browser';
+  const cliBinaryPath = options.cliBinaryPath || process.env.DREAMINA_CANVAS_BIN || '';
+  const cliExecFn = typeof options.cliExecFn === 'function' ? options.cliExecFn : undefined;
+
+  function resolveAccountBackend(account) {
+    if (account?.backend === 'canvas-cli') return 'canvas-cli';
+    if (account?.backend === 'browser') return 'browser';
+    return defaultBackend;
+  }
+
+  function buildCanvasCliDriver(opts = {}) {
+    return new DreaminaCanvasCliDriver({
+      binaryPath: cliBinaryPath,
+      execFn: cliExecFn,
+      profile: opts.profile || process.env.DREAMINA_CLI_PROFILE || 'default',
+      projectId: opts.projectId || null,
+      proxyUrl: opts.proxyUrl || null,
+      stateDir: opts.stateDir || path.join(dataDir, 'canvas-cli-state'),
+    });
+  }
 
   const jobLedger = new DreaminaJobLedger(dataDir, {
     defaultMaxConcurrency,
@@ -571,6 +604,9 @@ function createApiServer(options = {}) {
   }
 
   async function getOrOpenSession(account, opts = {}) {
+    if (resolveAccountBackend(account) === 'canvas-cli' && typeof options.sessionFactory !== 'function') {
+      return { kind: 'canvas-cli', async close() {} };
+    }
     const existing = activeSessions.get(account.id);
     if (existing) return existing;
 
@@ -651,6 +687,13 @@ function createApiServer(options = {}) {
     if (typeof options.rpcFactory === 'function') {
       return options.rpcFactory(account, session);
     }
+    if (resolveAccountBackend(account) === 'canvas-cli') {
+      return buildCanvasCliDriver({
+        profile: account.cliProfile || 'default',
+        projectId: account.cliProjectId || null,
+        proxyUrl: account.proxy || null,
+      });
+    }
     return new DreaminaDirectRpc({
       session,
       region: account.proxyCountry || undefined,
@@ -668,6 +711,7 @@ function createApiServer(options = {}) {
     if (!acc) return;
     const patch = {};
     if (rpc.workspaceId && rpc.workspaceId !== acc.workspaceId) patch.workspaceId = rpc.workspaceId;
+    if (rpc.projectId && rpc.projectId !== acc.cliProjectId) patch.cliProjectId = rpc.projectId;
     if (rpc.did && rpc.did !== acc.did) patch.did = rpc.did;
     if (rpc.mwebOrigin && rpc.mwebOrigin !== acc.mwebOrigin) patch.mwebOrigin = rpc.mwebOrigin;
     if (rpc.commerceOrigin && rpc.commerceOrigin !== acc.commerceOrigin) patch.commerceOrigin = rpc.commerceOrigin;
@@ -811,10 +855,11 @@ function createApiServer(options = {}) {
 
   async function finalizeJobExecution({ account, rpc, job, pollParams, download, creditsBefore, webhookUrl = null }) {
     try {
+      const defaultTimeoutMs = (Number(job.durationSec) || 5) >= 15 ? 900000 : 600000;
       const result = await rpc.pollTask({
         submitId: pollParams.submitId,
         historyRecordId: pollParams.historyRecordId,
-        timeoutMs: Number(pollParams.timeoutMs) || 300000,
+        timeoutMs: Number(pollParams.timeoutMs) || defaultTimeoutMs,
         pollIntervalMs: Number(pollParams.pollIntervalMs) || defaultPollIntervalMs,
         initialDelayMs:
           pollParams.initialDelayMs !== undefined ? Number(pollParams.initialDelayMs) : defaultInitialPollDelayMs,
@@ -1018,6 +1063,7 @@ function createApiServer(options = {}) {
           ok: true,
           service: 'seedance-dreamina-api',
           zeroCdp: true,
+          defaultBackend,
           activeSessions: activeSessions.size,
           activeJobs: summary.activeJobs,
           queuedJobs: summary.queuedJobs,
@@ -1061,6 +1107,110 @@ function createApiServer(options = {}) {
 
       if (req.method === 'GET' && pathname === '/v1/models') {
         sendJson(res, 200, { ok: true, models: listSupportedModels() });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/v1/cli/status') {
+        const profile = reqUrl.searchParams.get('profile') || process.env.DREAMINA_CLI_PROFILE || 'default';
+        const bin = cliExecFn
+          ? { found: true, path: cliBinaryPath || 'dreamina-canvas', installHint: '' }
+          : resolveCanvasCliBinary(cliBinaryPath);
+        if (!bin.found) {
+          sendJson(res, 200, {
+            ok: true,
+            installed: false,
+            binaryPath: bin.path,
+            installHint: bin.installHint,
+            profile,
+            loggedIn: false,
+          });
+          return;
+        }
+        const driver = buildCanvasCliDriver({ profile });
+        const [version, auth] = await Promise.all([
+          driver.getVersion().catch(() => null),
+          driver.getAuthStatus().catch((err) => ({ loggedIn: false, error: redact(err.message) })),
+        ]);
+        let credits = null;
+        let videoModels = null;
+        if (auth?.loggedIn) {
+          credits = await driver.getCredits().catch(() => null);
+          if (reqUrl.searchParams.get('models') === 'true') {
+            videoModels = await driver.listModels({ type: 'video' }).catch(() => null);
+          }
+        }
+        sendJson(res, 200, {
+          ok: true,
+          installed: true,
+          binaryPath: bin.path,
+          version: version?.version || null,
+          profile,
+          loggedIn: Boolean(auth?.loggedIn),
+          auth,
+          credits,
+          ...(videoModels ? { videoModels } : {}),
+        });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/v1/cli/auth/login') {
+        const body = await readJsonBody(req);
+        const profile = String(body.profile || process.env.DREAMINA_CLI_PROFILE || 'default').trim() || 'default';
+        const driver = buildCanvasCliDriver({ profile, proxyUrl: body.proxyUrl || null });
+        try {
+          const login = await driver.startAuthLogin({
+            noBrowser: body.noBrowser !== false,
+            force: Boolean(body.force),
+          });
+          sendJson(res, 200, { ok: true, profile, ...login });
+        } catch (err) {
+          const mapped = mapRpcErrorToHttp(err);
+          sendJson(res, mapped.status, { ok: false, code: mapped.code, error: redact(err.message || String(err)) });
+        }
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/v1/cli/auth/wait') {
+        const body = await readJsonBody(req);
+        const profile = String(body.profile || process.env.DREAMINA_CLI_PROFILE || 'default').trim() || 'default';
+        const deviceCode = String(body.deviceCode || '').trim();
+        if (!deviceCode) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_PROMPT', error: 'deviceCode is required' });
+          return;
+        }
+        const driver = buildCanvasCliDriver({ profile, proxyUrl: body.proxyUrl || null });
+        try {
+          const waited = await driver.waitAuthLogin({
+            deviceCode,
+            timeout: String(body.timeout || '5m'),
+          });
+          let account = null;
+          if (body.registerAccount !== false) {
+            const credits = await driver.getCredits().catch(() => ({ totalCredits: 0, displayName: null, vipLevel: null }));
+            const projectId = await driver.ensureProjectId().catch(() => null);
+            const accountId = String(body.accountId || `dreamina_cli_${profile}`).trim();
+            store.upsertMany([
+              {
+                id: accountId,
+                ownerId: String(body.ownerId || 'operator'),
+                backend: 'canvas-cli',
+                cliProfile: profile,
+                cliProjectId: projectId,
+                proxy: body.proxyUrl || null,
+                proxyCountry: body.proxyCountry || 'US',
+                creditsRemaining: credits.totalCredits,
+                maxConcurrency: 1,
+                status: credits.totalCredits > 0 ? 'active' : 'exhausted',
+                lastError: null,
+              },
+            ]);
+            account = sanitizeAccountPublic(store.get(accountId));
+          }
+          sendJson(res, 200, { ok: true, profile, auth: waited, account });
+        } catch (err) {
+          const mapped = mapRpcErrorToHttp(err);
+          sendJson(res, mapped.status, { ok: false, code: mapped.code, error: redact(err.message || String(err)) });
+        }
         return;
       }
 
@@ -1803,8 +1953,10 @@ if (require.main === module) {
     const isHeadless =
       process.env.DREAMINA_HEADLESS === 'true' ||
       (process.env.DREAMINA_HEADLESS !== 'false' && process.platform === 'linux' && !process.env.DISPLAY);
+    const activeBackend =
+      String(process.env.DREAMINA_BACKEND || 'browser').trim().toLowerCase() === 'canvas-cli' ? 'canvas-cli' : 'browser';
     console.log(
-      `[SeedanceDreaminaAPI] Listening on http://${host}:${port} (Zero-CDP Safe Passive Mode: concurrency=${app.jobLedger.defaultMaxConcurrency}, max/hr=${app.jobLedger.maxJobsPerHour}, max/day=${app.jobLedger.maxJobsPerDay}, maxQueue=${process.env.DREAMINA_MAX_QUEUE_DEPTH || DEFAULT_MAX_QUEUE_DEPTH}, headless=${isHeadless})`
+      `[SeedanceDreaminaAPI] Listening on http://${host}:${port} (backend=${activeBackend}, Safe Passive Mode: concurrency=${app.jobLedger.defaultMaxConcurrency}, max/hr=${app.jobLedger.maxJobsPerHour}, max/day=${app.jobLedger.maxJobsPerDay}, maxQueue=${process.env.DREAMINA_MAX_QUEUE_DEPTH || DEFAULT_MAX_QUEUE_DEPTH}, headless=${isHeadless})`
     );
     console.warn(
       '[SeedanceDreaminaAPI] DISCLAIMER (USE AT YOUR OWN RISK): Unofficial tool not affiliated with ByteDance/CapCut/Dreamina. Automation may violate platform ToS and cause account bans or lost credits. Provided AS IS with zero liability.'

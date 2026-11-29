@@ -13,6 +13,31 @@ Zero external npm runtime dependencies. Runs on Node.js >= 22 + Chromium / Chrom
 
 ---
 
+## Two Backends: Zero-CDP Browser OR Official Dreamina CLI (v0.4.0)
+
+Pick the backend that fits your risk tolerance — both expose the **exact same REST API, multimodal endpoints, passive FIFO wait queue, and completion webhooks**:
+
+| Backend | Best For | How Auth Works | Requirements |
+| --- | --- | --- | --- |
+| **`canvas-cli` (Recommended for risk-averse users)** | Single-account / personal workflows where zero browser automation matters most | Official CapCut/Dreamina OAuth Device Flow (`dreamina-canvas auth login`) | Official `dreamina-canvas` binary + eligible paid/Advanced Dreamina subscription |
+| **`browser` (Default, Zero-CDP MV3 Bridge)** | Any Dreamina account tier, multi-account pools, all web models & promo seats | Persistent headed Chromium profile (`dreamina-capture-session.js`) | Chromium / Chrome for Testing + Safe Passive Mode (`concurrency=1`) |
+
+### Risk-Averse Quick Start (Official `dreamina-canvas` CLI Backend)
+
+1. Install ByteDance's official Dreamina Canvas CLI:
+   - **macOS / Linux:** `curl -fsSL https://dreamina.capcut.com/canvas-cli/install.sh | bash`
+   - **Windows PowerShell:** `irm https://dreamina.capcut.com/canvas-cli/install.ps1 | iex`
+2. Set `DREAMINA_BACKEND=canvas-cli` in `.env`.
+3. Authorize once via official OAuth and register your account:
+   ```bash
+   npm run cli-login
+   ```
+4. Start the REST API (`npm start`) — zero Chromium processes, official OAuth tokens, full FIFO queue + webhooks + multimodal support.
+
+*(You can also mix both backends in one server by setting `"backend": "canvas-cli"` on specific accounts in `data/accounts.json` or calling `POST /v1/cli/auth/login` + `POST /v1/cli/auth/wait`.)*
+
+---
+
 ## Safe Passive Mode & Account Protection (v0.2.0)
 
 Consumer Dreamina accounts are monitored by ByteDance risk systems. Aggressive concurrency, robotic polling loops, headless Chromium, or cheap shared/datacenter VPNs can trigger bans. **v0.2.0 ships with Safe Passive Mode enabled by default** to keep your account safe over raw speed:
@@ -207,6 +232,9 @@ curl -X POST http://127.0.0.1:5981/v1/video/generate \
 | `GET` | `/v1/status` | Live status + active workers |
 | `GET` | `/v1/supply/summary` | Per-account slots, reserved/available credits, active jobs |
 | `GET` | `/v1/models` | All supported models, resolutions, and credit-per-second rates |
+| `GET` | `/v1/cli/status` | Check official `dreamina-canvas` CLI install, version, OAuth status & credits |
+| `POST` | `/v1/cli/auth/login` | Start official CapCut OAuth Device Flow (`verificationUriComplete` + `deviceCode`) |
+| `POST` | `/v1/cli/auth/wait` | Finish OAuth Device Flow and auto-register the `canvas-cli` account |
 | `POST` | `/v1/models/estimate` | Pre-flight credit cost estimate (`model`, `resolution`, `duration`) |
 | `GET` | `/v1/accounts` | List configured accounts (all secrets redacted) |
 | `POST` | `/v1/accounts/connect` | Connect a Dreamina account with optional proxy + AES-256-GCM storage |
