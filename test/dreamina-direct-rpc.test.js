@@ -94,6 +94,10 @@ describe('dreamina-direct-rpc: Signature, Payloads & Direct-RPC Client', () => {
       (e) => e.code === 'RISK_CHALLENGE'
     );
     assert.throws(
+      () => classifyDreaminaResponse({ ok: true, json: { ret: '6002', errmsg: 'account suspended for abnormal behavior' } }, 'test'),
+      (e) => e.code === 'ACCOUNT_BANNED' && e.retryable === false
+    );
+    assert.throws(
       () => classifyDreaminaResponse({ ok: true, json: { ret: '7001', errmsg: 'safety policy violation' } }, 'test'),
       (e) => e.code === 'SAFETY_REJECTED'
     );
@@ -124,6 +128,7 @@ describe('dreamina-direct-rpc: Signature, Payloads & Direct-RPC Client', () => {
               mwebOrigin: 'https://mweb-api-sg.capcut.com',
               commerceOrigin: 'https://commerce-api-sg.capcut.com',
               detectedRegion: 'SG',
+              platform: 'MacIntel',
             };
           }
           return null;
@@ -200,9 +205,9 @@ describe('dreamina-direct-rpc: Signature, Payloads & Direct-RPC Client', () => {
 
       const submitted = await rpc.submitVideoGeneration({ prompt: 'A calm sunset over the ocean', duration: 4 });
       assert.equal(submitted.taskId, 'task-1');
-      assert.ok(calls.some((c) => c.url.includes('https://mweb-api-sg.capcut.com/mweb/v1/aigc_draft/generate') && c.url.includes('webId=7709639306532652545')));
+      assert.ok(calls.some((c) => c.url.includes('https://mweb-api-sg.capcut.com/mweb/v1/aigc_draft/generate') && c.url.includes('webId=7709639306532652545') && c.url.includes('os=mac')));
 
-      const polled = await rpc.pollTask({ submitId: submitted.submitId, pollIntervalMs: 5, timeoutMs: 2000 });
+      const polled = await rpc.pollTask({ submitId: submitted.submitId, initialDelayMs: 0, pollIntervalMs: 5, timeoutMs: 2000 });
       assert.equal(polled.videoId, 'vid-abc');
 
       const dest = path.join(tmpDir, 'out.mp4');

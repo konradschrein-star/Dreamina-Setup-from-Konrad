@@ -19,6 +19,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const { DreaminaBridgeSession } = require('../src/lib/dreamina-bridge-host');
+const { loadEnvFile } = require('../src/server');
+loadEnvFile();
 
 function parseArgs(argv) {
   const args = {};

@@ -55,7 +55,7 @@ async function loginDreaminaAccount({
   password,
   proxy = null,
   proxyCountry = null,
-  maxConcurrency = 2,
+  maxConcurrency = 1,
   sessionFactory = null,
   rpcFactory = null,
   timeoutMs = 20000,
@@ -176,7 +176,7 @@ async function loginDreaminaAccount({
         cookies: exportedCookies,
         creditsRemaining: credits.totalCredits,
         vipLevel: credits.vipLevel || null,
-        maxConcurrency: Number(maxConcurrency) > 0 ? Number(maxConcurrency) : 2,
+        maxConcurrency: Number(maxConcurrency) > 0 ? Number(maxConcurrency) : 1,
         status: credits.totalCredits > 0 ? 'active' : 'exhausted',
       };
     } finally {

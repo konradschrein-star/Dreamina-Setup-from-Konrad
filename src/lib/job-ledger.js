@@ -14,7 +14,9 @@ const path = require('node:path');
 
 const ACTIVE_STATUSES = new Set(['queued', 'submitting', 'running']);
 const TERMINAL_STATUSES = new Set(['completed', 'failed']);
-const DEFAULT_MAX_CONCURRENCY = 2;
+const DEFAULT_MAX_CONCURRENCY = 1;
+const DEFAULT_MAX_JOBS_PER_HOUR = 12;
+const DEFAULT_MAX_JOBS_PER_DAY = 60;
 const MAX_HISTORY_RECORDS = 1000;
 
 class DreaminaJobLedger {
@@ -24,6 +26,12 @@ class DreaminaJobLedger {
     this.defaultMaxConcurrency = Number(options.defaultMaxConcurrency) > 0
       ? Number(options.defaultMaxConcurrency)
       : DEFAULT_MAX_CONCURRENCY;
+    this.maxJobsPerHour = options.maxJobsPerHour !== undefined
+      ? Math.max(0, Number(options.maxJobsPerHour) || 0)
+      : DEFAULT_MAX_JOBS_PER_HOUR;
+    this.maxJobsPerDay = options.maxJobsPerDay !== undefined
+      ? Math.max(0, Number(options.maxJobsPerDay) || 0)
+      : DEFAULT_MAX_JOBS_PER_DAY;
     this.jobs = new Map();
     this.load();
   }
@@ -161,6 +169,49 @@ class DreaminaJobLedger {
   }
 
   /**
+   * Counts recent jobs dispatched on an account over the past 1h and 24h
+   * to keep usage passive and prevent runaway loops from triggering risk bans.
+   */
+  inspectAccountPace(accountId, nowMs = Date.now()) {
+    const oneHourAgo = nowMs - 60 * 60 * 1000;
+    const oneDayAgo = nowMs - 24 * 60 * 60 * 1000;
+    let jobsLastHour = 0;
+    let jobsLastDay = 0;
+    let oldestHourJobTs = null;
+    let oldestDayJobTs = null;
+    for (const job of this.jobs.values()) {
+      if (job.accountId !== accountId) continue;
+      const ts = Date.parse(job.createdAt || 0);
+      if (!Number.isFinite(ts) || ts <= 0) continue;
+      if (ts >= oneDayAgo) {
+        jobsLastDay += 1;
+        if (oldestDayJobTs === null || ts < oldestDayJobTs) oldestDayJobTs = ts;
+      }
+      if (ts >= oneHourAgo) {
+        jobsLastHour += 1;
+        if (oldestHourJobTs === null || ts < oldestHourJobTs) oldestHourJobTs = ts;
+      }
+    }
+    const hourLimited = this.maxJobsPerHour > 0 && jobsLastHour >= this.maxJobsPerHour;
+    const dayLimited = this.maxJobsPerDay > 0 && jobsLastDay >= this.maxJobsPerDay;
+    let retryAfterSec = 0;
+    if (hourLimited && oldestHourJobTs !== null) {
+      retryAfterSec = Math.max(retryAfterSec, Math.ceil((oldestHourJobTs + 60 * 60 * 1000 - nowMs) / 1000));
+    }
+    if (dayLimited && oldestDayJobTs !== null) {
+      retryAfterSec = Math.max(retryAfterSec, Math.ceil((oldestDayJobTs + 24 * 60 * 60 * 1000 - nowMs) / 1000));
+    }
+    return {
+      jobsLastHour,
+      jobsLastDay,
+      maxJobsPerHour: this.maxJobsPerHour,
+      maxJobsPerDay: this.maxJobsPerDay,
+      paceLimited: hourLimited || dayLimited,
+      retryAfterSec: Math.max(0, retryAfterSec),
+    };
+  }
+
+  /**
    * Computes live slot & credit availability for a single account.
    */
   inspectAccountCapacity(account) {
@@ -171,6 +222,7 @@ class DreaminaJobLedger {
     const reservedCredits = this.getReservedCredits(account.id);
     const totalCredits = Number(account.creditsRemaining) || 0;
     const availableCredits = Math.max(0, totalCredits - reservedCredits);
+    const pace = this.inspectAccountPace(account.id);
     return {
       activeCount,
       maxConcurrency,
@@ -178,6 +230,10 @@ class DreaminaJobLedger {
       totalCredits,
       reservedCredits,
       availableCredits,
+      jobsLastHour: pace.jobsLastHour,
+      jobsLastDay: pace.jobsLastDay,
+      paceLimited: pace.paceLimited,
+      retryAfterSec: pace.retryAfterSec,
     };
   }
 
@@ -212,6 +268,8 @@ class DreaminaJobLedger {
 
     let sawSlotBusy = false;
     let sawInsufficientCredits = false;
+    let sawPaceLimited = false;
+    let minRetryAfterSec = Infinity;
     const candidates = [];
 
     for (const acc of pool) {
@@ -222,6 +280,13 @@ class DreaminaJobLedger {
         continue;
       }
       const cap = this.inspectAccountCapacity(acc);
+      if (cap.paceLimited) {
+        sawPaceLimited = true;
+        if (cap.retryAfterSec > 0 && cap.retryAfterSec < minRetryAfterSec) {
+          minRetryAfterSec = cap.retryAfterSec;
+        }
+        continue;
+      }
       if (cap.freeSlots <= 0) {
         sawSlotBusy = true;
         continue;
@@ -236,18 +301,28 @@ class DreaminaJobLedger {
     if (candidates.length === 0) {
       const reason = sawInsufficientCredits
         ? 'INSUFFICIENT_CREDITS'
+        : sawPaceLimited
+        ? 'ACCOUNT_PACE_LIMIT'
         : sawSlotBusy
         ? 'SLOTS_BUSY'
         : 'NO_HEALTHY_ACCOUNTS';
+      const retryAfterSec = Number.isFinite(minRetryAfterSec) ? minRetryAfterSec : 60;
       throw Object.assign(
         new Error(
           reason === 'INSUFFICIENT_CREDITS'
             ? `No eligible account has at least ${requiredCredits} unreserved credits`
+            : reason === 'ACCOUNT_PACE_LIMIT'
+            ? `Safe passive pace limit reached (max ${this.maxJobsPerHour}/hr, ${this.maxJobsPerDay}/day). Retry in ~${retryAfterSec}s to keep account safe.`
             : reason === 'SLOTS_BUSY'
             ? 'All eligible accounts are at max concurrency'
             : 'No healthy Dreamina accounts available (check auth/cooldown/status)'
         ),
-        { code: 'NO_ELIGIBLE_ACCOUNT', reason, statusCode: reason === 'INSUFFICIENT_CREDITS' ? 402 : 409 }
+        {
+          code: reason === 'ACCOUNT_PACE_LIMIT' ? 'ACCOUNT_PACE_LIMIT' : 'NO_ELIGIBLE_ACCOUNT',
+          reason,
+          retryAfterSec: reason === 'ACCOUNT_PACE_LIMIT' ? retryAfterSec : undefined,
+          statusCode: reason === 'INSUFFICIENT_CREDITS' ? 402 : reason === 'ACCOUNT_PACE_LIMIT' ? 429 : 409,
+        }
       );
     }
 
@@ -273,5 +348,7 @@ module.exports = {
   ACTIVE_STATUSES,
   TERMINAL_STATUSES,
   DEFAULT_MAX_CONCURRENCY,
+  DEFAULT_MAX_JOBS_PER_HOUR,
+  DEFAULT_MAX_JOBS_PER_DAY,
   DreaminaJobLedger,
 };

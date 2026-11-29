@@ -31,7 +31,40 @@ const {
 const { redact } = require('./lib/egress');
 
 const MAX_BODY_BYTES = 1024 * 1024;
-const COOLDOWN_RATE_LIMIT_MS = 10 * 60 * 1000;
+const COOLDOWN_RATE_LIMIT_BASE_MS = 30 * 60 * 1000;
+const COOLDOWN_RATE_LIMIT_MAX_MS = 4 * 60 * 60 * 1000;
+const COOLDOWN_RISK_CHALLENGE_MS = 6 * 60 * 60 * 1000;
+const DEFAULT_MIN_JOB_GAP_MS = 35 * 1000;
+const DEFAULT_MAX_JOB_GAP_MS = 65 * 1000;
+const DEFAULT_INITIAL_POLL_DELAY_MS = 18 * 1000;
+const DEFAULT_POLL_INTERVAL_MS = 12 * 1000;
+const DEFAULT_CREDIT_REFRESH_INTERVAL_MS = 15 * 60 * 1000;
+
+/**
+ * Loads key=value pairs from a local `.env` file without overriding existing process.env vars.
+ */
+function loadEnvFile(envPath = path.join(process.cwd(), '.env')) {
+  if (!fs.existsSync(envPath)) return false;
+  try {
+    const raw = fs.readFileSync(envPath, 'utf8');
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eq = trimmed.indexOf('=');
+      if (eq <= 0) continue;
+      const key = trimmed.slice(0, eq).trim();
+      if (!key || process.env[key] !== undefined) continue;
+      let val = trimmed.slice(eq + 1).trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      }
+      process.env[key] = val;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
@@ -84,7 +117,7 @@ function sanitizeAccountPublic(acc) {
     hasCookies: Array.isArray(acc.cookies) && acc.cookies.length > 0,
     hasStoredPassword: Boolean(acc.encryptedPassword),
     creditsRemaining: Number(acc.creditsRemaining) || 0,
-    maxConcurrency: Number(acc.maxConcurrency) || 2,
+    maxConcurrency: Number(acc.maxConcurrency) || 1,
     status: acc.status || 'new',
     cooldownUntil: acc.cooldownUntil || null,
     lastError: acc.lastError || null,
@@ -249,7 +282,7 @@ class DreaminaAccountStore {
           : (existing.creditsRemaining ?? 0),
         maxConcurrency: Number.isFinite(Number(raw.maxConcurrency)) && Number(raw.maxConcurrency) > 0
           ? Number(raw.maxConcurrency)
-          : (existing.maxConcurrency ?? 2),
+          : (existing.maxConcurrency ?? 1),
         status: raw.status || existing.status || (raw.cookies?.length ? 'active' : 'new'),
         lastError: raw.lastError !== undefined ? raw.lastError : (existing.lastError ?? null),
         updatedAt: new Date().toISOString(),
@@ -315,7 +348,9 @@ function mapRpcErrorToHttp(err) {
     case 'SAFETY_REJECTED':
       return { status: 422, code: err.code };
     case 'RATE_LIMITED':
+    case 'ACCOUNT_PACE_LIMIT':
       return { status: 429, code: err.code };
+    case 'ACCOUNT_BANNED':
     case 'RISK_CHALLENGE':
     case 'FINGERPRINT_AUDIT_FAILED':
       return { status: 403, code: err.code };
@@ -337,12 +372,64 @@ function createApiServer(options = {}) {
   const store = new DreaminaAccountStore(dataDir, { secretsKey });
   const proxyPool = options.proxyPool || new StaticProxyPool(dataDir);
   proxyPool.syncBindings(Array.from(store.accounts.values()));
-  const jobLedger = new DreaminaJobLedger(dataDir, { defaultMaxConcurrency: options.defaultMaxConcurrency || 2 });
+  const defaultMaxConcurrency =
+    Number(options.defaultMaxConcurrency) > 0
+      ? Number(options.defaultMaxConcurrency)
+      : Number(process.env.DREAMINA_DEFAULT_MAX_CONCURRENCY) > 0
+      ? Number(process.env.DREAMINA_DEFAULT_MAX_CONCURRENCY)
+      : 1;
+  const maxJobsPerHour =
+    options.maxJobsPerHour !== undefined
+      ? Number(options.maxJobsPerHour)
+      : process.env.DREAMINA_MAX_JOBS_PER_HOUR !== undefined
+      ? Number(process.env.DREAMINA_MAX_JOBS_PER_HOUR)
+      : 12;
+  const maxJobsPerDay =
+    options.maxJobsPerDay !== undefined
+      ? Number(options.maxJobsPerDay)
+      : process.env.DREAMINA_MAX_JOBS_PER_DAY !== undefined
+      ? Number(process.env.DREAMINA_MAX_JOBS_PER_DAY)
+      : 60;
+  const minJobGapMs =
+    options.minJobGapMs !== undefined
+      ? Math.max(0, Number(options.minJobGapMs) || 0)
+      : process.env.DREAMINA_MIN_JOB_GAP_MS !== undefined
+      ? Math.max(0, Number(process.env.DREAMINA_MIN_JOB_GAP_MS) || 0)
+      : DEFAULT_MIN_JOB_GAP_MS;
+  const maxJobGapMs =
+    options.maxJobGapMs !== undefined
+      ? Math.max(minJobGapMs, Number(options.maxJobGapMs) || minJobGapMs)
+      : process.env.DREAMINA_MAX_JOB_GAP_MS !== undefined
+      ? Math.max(minJobGapMs, Number(process.env.DREAMINA_MAX_JOB_GAP_MS) || minJobGapMs)
+      : Math.max(minJobGapMs, DEFAULT_MAX_JOB_GAP_MS);
+  const defaultPollIntervalMs =
+    options.pollIntervalMs !== undefined
+      ? Math.max(5, Number(options.pollIntervalMs) || DEFAULT_POLL_INTERVAL_MS)
+      : Number(process.env.DREAMINA_POLL_INTERVAL_MS) > 0
+      ? Number(process.env.DREAMINA_POLL_INTERVAL_MS)
+      : DEFAULT_POLL_INTERVAL_MS;
+  const defaultInitialPollDelayMs =
+    options.initialPollDelayMs !== undefined
+      ? Math.max(0, Number(options.initialPollDelayMs) || 0)
+      : process.env.DREAMINA_INITIAL_POLL_DELAY_MS !== undefined
+      ? Math.max(0, Number(process.env.DREAMINA_INITIAL_POLL_DELAY_MS) || 0)
+      : DEFAULT_INITIAL_POLL_DELAY_MS;
+  const creditRefreshIntervalMs =
+    options.creditRefreshIntervalMs !== undefined
+      ? Math.max(0, Number(options.creditRefreshIntervalMs) || 0)
+      : DEFAULT_CREDIT_REFRESH_INTERVAL_MS;
+
+  const jobLedger = new DreaminaJobLedger(dataDir, {
+    defaultMaxConcurrency,
+    maxJobsPerHour,
+    maxJobsPerDay,
+  });
   const activeSessions = new Map();
   const inFlightOpens = new Map();
   const connectingEmails = new Set();
   const auditedSessions = new Set();
   const lastDispatchAt = new Map();
+  const lastCreditRefreshAt = new Map();
   const backgroundTasks = new Set();
   const loginFn = typeof options.loginFn === 'function' ? options.loginFn : loginDreaminaAccount;
 
@@ -366,9 +453,13 @@ function createApiServer(options = {}) {
           session = await options.sessionFactory(account, opts);
         } else {
           const defaultHeadless =
-            process.env.DREAMINA_HEADLESS === 'false'
+            process.env.DREAMINA_HEADLESS === 'true'
+              ? true
+              : process.env.DREAMINA_HEADLESS === 'false'
               ? false
-              : process.platform === 'linux' && Boolean(process.env.DISPLAY)
+              : process.platform === 'win32' || process.platform === 'darwin'
+              ? false
+              : Boolean(process.env.DISPLAY)
               ? false
               : true;
           session = new DreaminaBridgeSession({
@@ -439,19 +530,54 @@ function createApiServer(options = {}) {
     });
   }
 
+  function persistRpcMetadata(accountId, rpc) {
+    if (!rpc || !accountId) return;
+    const acc = store.get(accountId);
+    if (!acc) return;
+    const patch = {};
+    if (rpc.workspaceId && rpc.workspaceId !== acc.workspaceId) patch.workspaceId = rpc.workspaceId;
+    if (rpc.did && rpc.did !== acc.did) patch.did = rpc.did;
+    if (rpc.mwebOrigin && rpc.mwebOrigin !== acc.mwebOrigin) patch.mwebOrigin = rpc.mwebOrigin;
+    if (rpc.commerceOrigin && rpc.commerceOrigin !== acc.commerceOrigin) patch.commerceOrigin = rpc.commerceOrigin;
+    if (Object.keys(patch).length > 0) {
+      store.updateAccount(accountId, patch);
+    }
+  }
+
+  function closeSessionQuietly(accountId) {
+    const opened = activeSessions.get(accountId);
+    if (opened && typeof opened.close === 'function') {
+      opened.close().catch(() => {});
+    }
+    activeSessions.delete(accountId);
+    auditedSessions.delete(accountId);
+  }
+
   function handleRpcFailure(accountId, err) {
     if (err instanceof DreaminaRpcError) {
-      if (err.code === 'AUTH_EXPIRED') {
+      if (err.code === 'ACCOUNT_BANNED') {
+        store.updateAccount(accountId, { status: 'banned', lastError: err.code });
+        closeSessionQuietly(accountId);
+      } else if (err.code === 'AUTH_EXPIRED') {
         store.updateAccount(accountId, { status: 'auth_expired', lastError: err.code });
       } else if (err.code === 'INSUFFICIENT_CREDITS') {
         store.updateAccount(accountId, { status: 'exhausted', creditsRemaining: 0, lastError: err.code });
       } else if (err.code === 'RATE_LIMITED') {
+        const cur = store.get(accountId);
+        const hits = Math.min(4, (Number(cur?.rateLimitHits) || 0) + 1);
+        const backoffMs = Math.min(COOLDOWN_RATE_LIMIT_MAX_MS, COOLDOWN_RATE_LIMIT_BASE_MS * Math.pow(2, hits - 1));
         store.updateAccount(accountId, {
-          cooldownUntil: new Date(Date.now() + COOLDOWN_RATE_LIMIT_MS).toISOString(),
+          cooldownUntil: new Date(Date.now() + backoffMs).toISOString(),
+          rateLimitHits: hits,
           lastError: err.code,
         });
       } else if (err.code === 'RISK_CHALLENGE') {
-        store.updateAccount(accountId, { status: 'risk_challenged', lastError: err.code });
+        store.updateAccount(accountId, {
+          status: 'risk_challenged',
+          cooldownUntil: new Date(Date.now() + COOLDOWN_RISK_CHALLENGE_MS).toISOString(),
+          lastError: err.code,
+        });
+        closeSessionQuietly(accountId);
       }
     }
   }
@@ -462,9 +588,12 @@ function createApiServer(options = {}) {
     });
     const rpc = buildRpc(account, session);
     const credits = await rpc.getCredits();
+    persistRpcMetadata(account.id, rpc);
+    lastCreditRefreshAt.set(account.id, Date.now());
     store.updateAccount(account.id, {
       creditsRemaining: credits.totalCredits,
       status: credits.totalCredits > 0 ? 'active' : 'exhausted',
+      rateLimitHits: 0,
       lastError: null,
     });
     const cap = jobLedger.inspectAccountCapacity({
@@ -551,8 +680,10 @@ function createApiServer(options = {}) {
       const result = await rpc.pollTask({
         submitId: pollParams.submitId,
         historyRecordId: pollParams.historyRecordId,
-        timeoutMs: Number(pollParams.timeoutMs) || 180000,
-        pollIntervalMs: Number(pollParams.pollIntervalMs) || 4000,
+        timeoutMs: Number(pollParams.timeoutMs) || 300000,
+        pollIntervalMs: Number(pollParams.pollIntervalMs) || defaultPollIntervalMs,
+        initialDelayMs:
+          pollParams.initialDelayMs !== undefined ? Number(pollParams.initialDelayMs) : defaultInitialPollDelayMs,
       });
 
       let mediaUrl = null;
@@ -565,26 +696,37 @@ function createApiServer(options = {}) {
         bytes = dl.bytes;
       }
 
-      let creditsAfter = null;
+      // Avoid hammering /commerce/v1/benefits/user_credit after every single video:
+      // only poll live credit balance when creditRefreshIntervalMs has elapsed.
+      let creditsAfter = Math.max(0, creditsBefore - (Number(job.estimatedCredits) || 0));
       let creditsSpent = job.estimatedCredits;
-      if (typeof rpc.getCredits === 'function') {
+      const lastRef = lastCreditRefreshAt.get(account.id) || 0;
+      const shouldRefreshLive =
+        typeof rpc.getCredits === 'function' &&
+        (creditRefreshIntervalMs === 0 || Date.now() - lastRef >= creditRefreshIntervalMs);
+
+      if (shouldRefreshLive) {
         try {
           const fresh = await rpc.getCredits();
+          lastCreditRefreshAt.set(account.id, Date.now());
           creditsAfter = fresh.totalCredits;
           const delta = creditsBefore - creditsAfter;
           if (Number.isFinite(delta) && delta >= 0) {
             creditsSpent = delta;
           }
-          store.updateAccount(account.id, {
-            creditsRemaining: creditsAfter,
-            status: creditsAfter > 0 ? 'active' : 'exhausted',
-            lastError: null,
-          });
         } catch {
-          creditsAfter = Math.max(0, creditsBefore - (Number(job.estimatedCredits) || 0));
-          store.updateAccount(account.id, { creditsRemaining: creditsAfter });
+          // Keep estimated deduction on transient credit-check failure
         }
       }
+
+      store.updateAccount(account.id, {
+        creditsRemaining: creditsAfter,
+        status: creditsAfter > 0 ? 'active' : 'exhausted',
+        rateLimitHits: 0,
+        lastError: null,
+      });
+      // Record completion timestamp so the passive human gap waits after job finish too
+      lastDispatchAt.set(account.id, Date.now());
 
       const updatedJob = jobLedger.updateJob(job.jobId, {
         status: 'completed',
@@ -793,7 +935,7 @@ function createApiServer(options = {}) {
             password,
             proxy: chosenProxy,
             proxyCountry: chosenCountry,
-            maxConcurrency: Number(body.maxConcurrency) || 2,
+            maxConcurrency: Number(body.maxConcurrency) || defaultMaxConcurrency,
           });
 
           if (loginResult.accountUid) {
@@ -1050,6 +1192,7 @@ function createApiServer(options = {}) {
             ok: false,
             code: leaseErr.code || 'NO_ELIGIBLE_ACCOUNT',
             reason: leaseErr.reason || null,
+            ...(leaseErr.retryAfterSec !== undefined ? { retryAfterSec: leaseErr.retryAfterSec } : {}),
             error: redact(leaseErr.message),
           });
           return;
@@ -1059,9 +1202,17 @@ function createApiServer(options = {}) {
         const creditsBefore = Number(account.creditsRemaining) || 0;
 
         try {
-          const jitterMs = computeAccountDispatchJitterMs(account.id, lastDispatchAt.get(account.id));
-          if (jitterMs > 0) {
-            await new Promise((r) => setTimeout(r, jitterMs));
+          if (minJobGapMs > 0) {
+            const jitterMs = computeAccountDispatchJitterMs(
+              account.id,
+              lastDispatchAt.get(account.id),
+              Date.now(),
+              minJobGapMs,
+              maxJobGapMs
+            );
+            if (jitterMs > 0) {
+              await new Promise((r) => setTimeout(r, jitterMs));
+            }
           }
           lastDispatchAt.set(account.id, Date.now());
 
@@ -1080,6 +1231,7 @@ function createApiServer(options = {}) {
             enableUnlimited: Boolean(body.enableUnlimited),
             workspaceId: body.workspaceId,
           });
+          persistRpcMetadata(account.id, rpc);
 
           const runningJob = jobLedger.updateJob(job.jobId, {
             status: 'running',
@@ -1202,11 +1354,22 @@ function createApiServer(options = {}) {
 }
 
 if (require.main === module) {
-  const port = Number.parseInt(process.env.PORT || '5955', 10);
+  loadEnvFile();
+  const port = Number.parseInt(process.env.PORT || '5981', 10);
   const host = process.env.HOST || '127.0.0.1';
   const app = createApiServer();
   app.server.listen(port, host, () => {
-    console.log(`[SeedanceDreaminaAPI] Listening on http://${host}:${port} (Zero-CDP AliasMode mode)`);
+    const isHeadless =
+      process.env.DREAMINA_HEADLESS === 'true' ||
+      (process.env.DREAMINA_HEADLESS !== 'false' && process.platform === 'linux' && !process.env.DISPLAY);
+    console.log(
+      `[SeedanceDreaminaAPI] Listening on http://${host}:${port} (Zero-CDP Safe Passive Mode: concurrency=${app.jobLedger.defaultMaxConcurrency}, max/hr=${app.jobLedger.maxJobsPerHour}, max/day=${app.jobLedger.maxJobsPerDay}, headless=${isHeadless})`
+    );
+    if (isHeadless) {
+      console.warn(
+        '[SeedanceDreaminaAPI] WARNING: Running headless (--headless=new) increases Dreamina ban risk. Prefer headed mode (DREAMINA_HEADLESS=false or Xvfb :99).'
+      );
+    }
   });
   const shutdown = async () => {
     await app.close();
@@ -1219,4 +1382,5 @@ if (require.main === module) {
 module.exports = {
   DreaminaAccountStore,
   createApiServer,
+  loadEnvFile,
 };

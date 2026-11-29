@@ -44,15 +44,24 @@ npm run check
 All syntax checks and `node --test` suites must exit `0` before starting the server.
 
 ### 5. Connect the User's Dreamina Account
-Choose the right flow for the user's environment:
+**ALWAYS prefer Option A (Manual Headed Login)** so the user logs in like a normal human with zero synthetic form clicks. Only use Option B if running unattended on a remote VPS with a dedicated residential/ISP IP.
 
-- **Option A — Desktop / Headed Session Capture (Best for first-time setup):**
+- **Option A — Desktop / Headed Manual Session Capture (Strongly Recommended):**
   ```bash
   node scripts/dreamina-capture-session.js --profile dreamina_01 --country US --headed
   ```
-  Tell the user to log in inside the Chromium window that opens (Google, TikTok, or Email login all work). Once logged in and on `dreamina.capcut.com`, finish the prompt so Chrome flushes cookies cleanly to `data/dreamina-profiles/dreamina_01`.
+  Tell the user to log in manually inside the Chromium window that opens (Google, TikTok, or Email login all work). Wait until they are on `dreamina.capcut.com`, then press Ctrl+C so Chrome flushes cookies cleanly to `data/dreamina-profiles/dreamina_01`.
 
-- **Option B — API Email/Password Connect (With Optional Proxy):**
+### Safe Passive Anti-Ban Defaults (v0.2.0)
+To protect user accounts from ByteDance risk flags, the server enforces **Safe Passive Mode** by default (automatically loaded from `.env`):
+- **Concurrency = `1`** per account (`DREAMINA_DEFAULT_MAX_CONCURRENCY=1`). Never push parallel jobs onto a single consumer account.
+- **Human pacing:** `35–65s` randomized cooldown between jobs (`DREAMINA_MIN_JOB_GAP_MS` / `DREAMINA_MAX_JOB_GAP_MS`), capped at **`12` jobs/hour** and **`60` jobs/day** per account.
+- **Gentle jittered polling:** Waits `~18s` before the first status check, polls every `~12s ± 30%` with step-up backoff, reuses one persistent `workspaceId` (no workspace spam), and refreshes live credit balances at most every 15 minutes.
+- **Headed by default:** Desktop launches headed (`DREAMINA_HEADLESS=false`) because `--headless=new` raises ban risk.
+- **Auto-quarantine circuit breaker:** Immediately halts an account on `ACCOUNT_BANNED` or `RISK_CHALLENGE` (6h quarantine) and applies exponential cooldown (`30m -> 4h`) on `RATE_LIMITED`.
+- **Account safety rules:** Use your home IP or a clean dedicated static ISP IP (never cheap shared VPNs/datacenter IPs), never share one Dreamina account across multiple IPs, and warm up brand-new accounts gently.
+
+- **Option B — API Email/Password Connect (Remote VPS Fallback Only):**
   Start the server (`npm start`), then call:
   ```bash
   curl -X POST http://127.0.0.1:5981/v1/accounts/connect \

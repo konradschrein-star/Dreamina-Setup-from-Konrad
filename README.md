@@ -5,8 +5,21 @@ Turn your own ByteDance Dreamina account into a local, **Zero-CDP REST API** for
 Zero external npm runtime dependencies. Runs on Node.js >= 22 + Chromium / Chrome for Testing (or AliasMode Chromium) with an isolated MV3 extension bridge, built-in loopback proxy relay, AES-256-GCM encrypted credentials at rest, and durable multi-account job/credit queuing.
 
 - **Don't want to self-host?** Get managed hosting + a dedicated static ISP IP for **$30/mo** (+$15/mo per extra account) at [avatarity.dev/Dreamina-Setup-For-Free](https://avatarity.dev/Dreamina-Setup-For-Free).
-- **Want a full-on managed setup?** Join the [Discord server](https://discord.gg/J92WETCATH) or message [@konradschreiner](https://x.com/konradschreiner).
-- **Saved you hundreds of dollars on Seedance?** Leave a tip and a note in the Tip Jar at [avatarity.dev/Dreamina-Setup-For-Free#tip-jar](https://avatarity.dev/Dreamina-Setup-For-Free#tip-jar).
+- **Want a full-on managed setup?** Join the [Discord server](https://discord.gg/J92WETCATH) or message [@Raedchen_](https://x.com/Raedchen_).
+- **Saved you hundreds of dollars on Seedance?** Leave a tip and a note in the Tip Jar at [avatarity.dev/Dreamina-Setup-For-Free/tip](https://avatarity.dev/Dreamina-Setup-For-Free/tip).
+
+---
+
+## Safe Passive Mode & Account Protection (v0.2.0)
+
+Consumer Dreamina accounts are monitored by ByteDance risk systems. Aggressive concurrency, robotic polling loops, headless Chromium, or cheap shared/datacenter VPNs can trigger bans. **v0.2.0 ships with Safe Passive Mode enabled by default** to keep your account safe over raw speed:
+
+- **Concurrency = `1` per account** (`DREAMINA_DEFAULT_MAX_CONCURRENCY=1`) — no parallel bursts on a single consumer seat.
+- **Human pacing & soft caps:** Randomized **`35s–65s` rest** between jobs (`DREAMINA_MIN_JOB_GAP_MS` / `DREAMINA_MAX_JOB_GAP_MS`), capped at **`12` videos/hour** and **`60` videos/day** per account (`429 ACCOUNT_PACE_LIMIT` with `retryAfterSec`).
+- **Low-frequency jittered polling:** Waits `~18s` before the first status check, polls every `~12s ± 30%` with step-up backoff, reuses one persistent `workspaceId` (no repeated `workspace/create` spam), matches your real OS (`windows` / `mac` / `linux`), and throttles live `user_credit` checks to once per 15 minutes.
+- **Headed by default + automatic `.env` loading:** Desktop runs headed (`DREAMINA_HEADLESS=false`) automatically so you never silently launch `--headless=new`.
+- **Fail-closed ban/risk circuit breaker:** Immediately halts an account and closes its browser session on `ACCOUNT_BANNED` or `RISK_CHALLENGE` (6h quarantine), and applies exponential cooldown (`30m -> 4h`) on `RATE_LIMITED`.
+- **Best practices:** Always use manual headed login (`dreamina-capture-session.js --headed`), run on your own home IP or a clean dedicated static ISP IP (never shared/datacenter VPNs), and warm up brand-new accounts gently.
 
 ---
 
@@ -133,8 +146,8 @@ Poll `GET /v1/jobs/<jobId>` until `status` is `completed`, then download the MP4
 ## Managed Hosting & Support
 
 - **Managed Hosting ($30/mo + $15/mo per extra account, Dedicated IP included):** [avatarity.dev/Dreamina-Setup-For-Free](https://avatarity.dev/Dreamina-Setup-For-Free)
-- **Full-On Managed Setup & Community:** [Join Discord](https://discord.gg/J92WETCATH) or contact [@konradschreiner](https://x.com/konradschreiner)
-- **Tip Jar (Stripe + Custom Message):** [avatarity.dev/Dreamina-Setup-For-Free#tip-jar](https://avatarity.dev/Dreamina-Setup-For-Free#tip-jar)
+- **Full-On Managed Setup & Community:** [Join Discord](https://discord.gg/J92WETCATH) or contact [@Raedchen_](https://x.com/Raedchen_)
+- **Tip Jar (Stripe + Custom Message):** [avatarity.dev/Dreamina-Setup-For-Free/tip](https://avatarity.dev/Dreamina-Setup-For-Free/tip)
 - **Enterprise Seedance (`$0.173/s`, 100+ concurrency):** [avatarity.dev/seedance](https://avatarity.dev/seedance)
 
 MIT Licensed. Use responsibly and in accordance with your local laws and platform terms.

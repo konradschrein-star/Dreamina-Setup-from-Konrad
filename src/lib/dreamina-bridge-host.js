@@ -64,9 +64,13 @@ class DreaminaBridgeSession {
     this.proxyCountry = options.proxyCountry ? String(options.proxyCountry).trim().toUpperCase() : undefined;
     this.expectedExitIp = options.expectedExitIp ? String(options.expectedExitIp).trim() : null;
     const defaultHeadless =
-      process.env.DREAMINA_HEADLESS === 'false'
+      process.env.DREAMINA_HEADLESS === 'true'
+        ? true
+        : process.env.DREAMINA_HEADLESS === 'false'
         ? false
-        : process.platform === 'linux' && Boolean(process.env.DISPLAY)
+        : process.platform === 'win32' || process.platform === 'darwin'
+        ? false
+        : Boolean(process.env.DISPLAY)
         ? false
         : true;
     this.headless = options.headless !== undefined ? Boolean(options.headless) : defaultHeadless;
@@ -373,9 +377,10 @@ class DreaminaBridgeSession {
 
   async probeFingerprintAndAudit(tabId) {
     const probe = await this.call('exec_main', { tabId, action: 'probe_env' });
+    const isAliasMode = Boolean(this._spec && this._spec.isAliasMode);
     const coherence = auditFingerprintCoherence(
       {
-        chromeMajor: this._spec.chromeMajor,
+        ...(isAliasMode ? { chromeMajor: this._spec.chromeMajor } : {}),
         platform:
           this._spec.platform === 'windows'
             ? 'Win32'
@@ -383,9 +388,8 @@ class DreaminaBridgeSession {
             ? 'MacIntel'
             : 'Linux x86_64',
         hostPlatform: this._spec.hostPlatform,
-        proxyCountry: this._spec.proxyCountry,
-        timezone: this._spec.timezone,
-        webglRenderer: this._spec.webglRenderer,
+        ...(isAliasMode && this._spec.proxyCountry ? { proxyCountry: this._spec.proxyCountry } : {}),
+        ...(isAliasMode ? { timezone: this._spec.timezone, webglRenderer: this._spec.webglRenderer } : {}),
       },
       probe
     );

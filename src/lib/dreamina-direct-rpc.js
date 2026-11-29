@@ -77,6 +77,13 @@ class DreaminaRpcError extends Error {
 /**
  * Resolves Dreamina API origins for a given region code (`US`, `CA`, `DE`, etc.).
  */
+function normalizeDreaminaOsQuery(raw) {
+  const s = String(raw || process.platform || 'windows').trim().toLowerCase();
+  if (s.includes('mac') || s === 'darwin' || s === 'osx') return 'mac';
+  if (s.includes('linux') || s.includes('x11')) return 'linux';
+  return 'windows';
+}
+
 function resolveRegionalEndpoints(countryCode = 'US') {
   const cc = String(countryCode || 'US').trim().toUpperCase();
   if (cc === 'US' || cc === 'CA') {
@@ -345,6 +352,22 @@ function classifyDreaminaResponse(rpcRes, contextLabel = 'rpc') {
       retryable: false,
     });
   }
+  if (
+    lower.includes('ban') ||
+    lower.includes('suspend') ||
+    lower.includes('disabled') ||
+    lower.includes('frozen') ||
+    lower.includes('blocked') ||
+    lower.includes('abnormal') ||
+    lower.includes('restrict') ||
+    lower.includes('locked') ||
+    lower.includes('terminated')
+  ) {
+    throw new DreaminaRpcError('ACCOUNT_BANNED', `[DreaminaRpc:${contextLabel}] ${msg}`, {
+      ret,
+      retryable: false,
+    });
+  }
   if (lower.includes('captcha') || lower.includes('verify') || lower.includes('risk') || lower.includes('security')) {
     throw new DreaminaRpcError('RISK_CHALLENGE', `[DreaminaRpc:${contextLabel}] ${msg}`, {
       ret,
@@ -408,6 +431,9 @@ class DreaminaDirectRpc {
     this._pinnedRegion = Boolean(options.region);
     this.did = options.did || null;
     this.workspaceId = options.workspaceId || null;
+    this.platformOs = normalizeDreaminaOsQuery(
+      options.os || options.session?._spec?.platform || options.session?.platform || process.platform
+    );
     this._metaSynced = false;
   }
 
@@ -429,6 +455,9 @@ class DreaminaDirectRpc {
     if (!meta || typeof meta !== 'object') return;
     if (!this.did && meta.did) {
       this.did = String(meta.did);
+    }
+    if (meta.platform) {
+      this.platformOs = normalizeDreaminaOsQuery(meta.platform);
     }
     if (!this._pinnedRegion) {
       const reg = meta.detectedRegion || meta.locationCountryCode || meta.storeCountryCode;
@@ -598,7 +627,7 @@ class DreaminaDirectRpc {
       'mweb',
       '/mweb/v1/aigc_draft/generate',
       {
-        os: 'windows',
+        os: this.platformOs || 'windows',
         web_component_open_flag: '1',
         generate_id: `gen-${crypto.randomUUID()}`,
         babi_param: babiParam,
@@ -625,9 +654,36 @@ class DreaminaDirectRpc {
     };
   }
 
-  async pollTask({ submitId, historyRecordId = null, timeoutMs = 180000, pollIntervalMs = 4000 }) {
-    const deadline = Date.now() + timeoutMs;
+  async pollTask({
+    submitId,
+    historyRecordId = null,
+    timeoutMs = 300000,
+    pollIntervalMs = 12000,
+    initialDelayMs = 18000,
+    jitterRatio = 0.3,
+  }) {
+    const startedAt = Date.now();
+    const deadline = startedAt + timeoutMs;
+    const baseInterval = Math.max(5, Number(pollIntervalMs) || 12000);
+    const safeInitialDelay = Math.max(0, Number(initialDelayMs) || 0);
+    const jittered = (ms) => {
+      if (ms <= 50 || jitterRatio <= 0) return ms;
+      const spread = ms * jitterRatio;
+      const offset = (crypto.randomInt(0, 1000) / 1000) * 2 * spread - spread;
+      return Math.max(50, Math.round(ms + offset));
+    };
+
+    // Wait passively before the first poll (videos never finish in <18s; 0ms immediate polling is a bot tell)
+    if (safeInitialDelay > 0 && Date.now() < deadline) {
+      const firstWait = Math.min(jittered(safeInitialDelay), Math.max(0, deadline - Date.now()));
+      if (firstWait > 0) {
+        await new Promise((r) => setTimeout(r, firstWait));
+      }
+    }
+
+    let attempt = 0;
     while (Date.now() < deadline) {
+      attempt += 1;
       const json = await this._postJson(
         'mweb',
         '/mweb/v1/get_history_by_ids',
@@ -648,7 +704,12 @@ class DreaminaDirectRpc {
         });
       }
 
-      await new Promise((r) => setTimeout(r, pollIntervalMs));
+      // Gentle step-up backoff after 60s so long renders stay super low-frequency
+      const elapsed = Date.now() - startedAt;
+      const stepFactor = elapsed > 120000 ? 1.6 : elapsed > 60000 ? 1.3 : 1.0;
+      const nextWait = Math.min(jittered(baseInterval * stepFactor), Math.max(0, deadline - Date.now()));
+      if (nextWait <= 0) break;
+      await new Promise((r) => setTimeout(r, nextWait));
     }
 
     throw new DreaminaRpcError('POLL_TIMEOUT', `[DreaminaRpc] Video generation timed out after ${timeoutMs}ms (submitId=${submitId})`, {

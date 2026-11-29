@@ -17,6 +17,9 @@ describe('Seedance Dreamina HTTP API Server', () => {
     const app = createApiServer({
       dataDir: tmpDir,
       apiKey: 'test-secret-token',
+      minJobGapMs: 0,
+      initialPollDelayMs: 0,
+      pollIntervalMs: 5,
       sessionFactory: async () => ({
         async close() {},
       }),
@@ -192,6 +195,10 @@ describe('Seedance Dreamina HTTP API Server', () => {
     const app = createApiServer({
       dataDir: tmpDir,
       apiKey: 'supply-secret',
+      minJobGapMs: 0,
+      initialPollDelayMs: 0,
+      pollIntervalMs: 5,
+      creditRefreshIntervalMs: 0,
       sessionFactory: async () => ({ async close() {} }),
       rpcFactory: (account) => ({
         async getCredits() {
@@ -384,6 +391,129 @@ describe('Seedance Dreamina HTTP API Server', () => {
       assert.equal(failRes.status, 500);
       assert.equal(closeCalls, 1);
       assert.equal(app.activeSessions.has('acc_fail'), false);
+    } finally {
+      await app.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces Safe Passive Mode defaults (concurrency=1, hourly cap, workspaceId persistence, ACCOUNT_BANNED circuit breaker)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-safe-mode-'));
+    let sessionCloses = 0;
+    let triggerBan = false;
+
+    const app = createApiServer({
+      dataDir: tmpDir,
+      apiKey: 'safe-secret',
+      minJobGapMs: 0,
+      initialPollDelayMs: 0,
+      pollIntervalMs: 5,
+      maxJobsPerHour: 2,
+      sessionFactory: async () => ({
+        async close() {
+          sessionCloses += 1;
+        },
+      }),
+      rpcFactory: (account) => {
+        const rpcObj = {
+          workspaceId: account.workspaceId || null,
+          did: account.did || '7700112233',
+          mwebOrigin: 'https://mweb-api-sg.capcut.com',
+          commerceOrigin: 'https://commerce-api-sg.capcut.com',
+          async getCredits() {
+            return { vipCredit: 500, giftCredit: 0, purchaseCredit: 0, totalCredits: 500, vipLevel: 'ultra' };
+          },
+          async submitVideoGeneration() {
+            if (triggerBan) {
+              throw new DreaminaRpcError('ACCOUNT_BANNED', 'account suspended due to abnormal activity');
+            }
+            rpcObj.workspaceId = 987654321;
+            return {
+              submitId: `sub-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+              taskId: 't-safe',
+              historyRecordId: 'h-safe',
+              durationSec: 4,
+              resolution: '480p',
+              aspectRatio: '16:9',
+              modelReqKey: 'dreamina_seedance_45_pro',
+            };
+          },
+          async pollTask({ submitId }) {
+            return { videoUrl: `https://cdn.example.invalid/${submitId}.mp4`, sizeBytes: 24 };
+          },
+          async downloadVideo(_url, destPath) {
+            fs.mkdirSync(path.dirname(destPath), { recursive: true });
+            const fakeMp4 = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypmp42'), Buffer.alloc(16)]);
+            fs.writeFileSync(destPath, fakeMp4);
+            return { destPath, bytes: fakeMp4.length };
+          },
+        };
+        return rpcObj;
+      },
+    });
+
+    await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${app.server.address().port}`;
+    const hdrs = { Authorization: 'Bearer safe-secret', 'Content-Type': 'application/json' };
+
+    try {
+      assert.equal(app.jobLedger.defaultMaxConcurrency, 1);
+
+      await fetch(`${base}/v1/accounts/import`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({
+          accounts: [
+            { id: 'acc_safe', status: 'active', creditsRemaining: 500 },
+            { id: 'acc_ban', status: 'active', creditsRemaining: 500 },
+          ],
+        }),
+      });
+
+      const acc1 = app.store.get('acc_safe');
+      assert.equal(acc1.maxConcurrency, 1);
+
+      // Job 1 succeeds and persists workspaceId + did + mwebOrigin back to account store
+      const g1 = await fetch(`${base}/v1/video/generate`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({ accountId: 'acc_safe', prompt: 'Gentle waves', duration: 4 }),
+      });
+      assert.equal(g1.status, 200);
+      assert.equal(app.store.get('acc_safe').workspaceId, 987654321);
+      assert.equal(app.store.get('acc_safe').did, '7700112233');
+
+      // Job 2 succeeds (reaches maxJobsPerHour=2)
+      const g2 = await fetch(`${base}/v1/video/generate`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({ accountId: 'acc_safe', prompt: 'Forest mist', duration: 4 }),
+      });
+      assert.equal(g2.status, 200);
+
+      // Job 3 is blocked by passive hourly pace guardrail (429 ACCOUNT_PACE_LIMIT)
+      const g3 = await fetch(`${base}/v1/video/generate`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({ accountId: 'acc_safe', prompt: 'Too fast', duration: 4 }),
+      });
+      assert.equal(g3.status, 429);
+      const g3Json = await g3.json();
+      assert.equal(g3Json.code, 'ACCOUNT_PACE_LIMIT');
+      assert.ok(g3Json.retryAfterSec > 0);
+
+      // ACCOUNT_BANNED circuit breaker immediately marks account banned & closes active session
+      triggerBan = true;
+      const b1 = await fetch(`${base}/v1/video/generate`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({ accountId: 'acc_ban', prompt: 'Should trip ban guard', duration: 4 }),
+      });
+      assert.equal(b1.status, 403);
+      assert.equal((await b1.json()).code, 'ACCOUNT_BANNED');
+      assert.equal(app.store.get('acc_ban').status, 'banned');
+      assert.equal(app.activeSessions.has('acc_ban'), false);
+      assert.ok(sessionCloses >= 1);
     } finally {
       await app.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

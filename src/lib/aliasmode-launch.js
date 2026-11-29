@@ -289,6 +289,7 @@ function buildAliasModeLaunchSpec(profileName, options = {}) {
   const expectedExitIp = options.expectedExitIp ? String(options.expectedExitIp).trim() : null;
   const headless = options.headless !== undefined ? Boolean(options.headless) : false;
 
+  const includeAliasModeFlags = isAliasMode || !executablePath;
   const args = [
     ...(guardHostPlatform === 'linux' ? ['--no-sandbox'] : []),
     '--no-first-run',
@@ -297,21 +298,25 @@ function buildAliasModeLaunchSpec(profileName, options = {}) {
     '--disable-renderer-backgrounding',
     `--window-size=${screenDims.windowWidth},${screenDims.windowHeight}`,
     '--window-position=0,0',
-    `--fingerprint=${seedInt}`,
-    `--fingerprint-platform=${platform}`,
-    `--fingerprint-screen-width=${screenDims.screenWidth}`,
-    `--fingerprint-screen-height=${screenDims.screenHeight}`,
-    `--fingerprint-hardware-concurrency=${hardwareConcurrency}`,
-    `--fingerprint-device-memory=${deviceMemory}`,
-    `--fingerprint-timezone=${timezone}`,
-    `--fingerprint-locale=${locale}`,
-    '--fingerprint-noise',
+    ...(includeAliasModeFlags
+      ? [
+          `--fingerprint=${seedInt}`,
+          `--fingerprint-platform=${platform}`,
+          `--fingerprint-screen-width=${screenDims.screenWidth}`,
+          `--fingerprint-screen-height=${screenDims.screenHeight}`,
+          `--fingerprint-hardware-concurrency=${hardwareConcurrency}`,
+          `--fingerprint-device-memory=${deviceMemory}`,
+          `--fingerprint-timezone=${timezone}`,
+          `--fingerprint-locale=${locale}`,
+          '--fingerprint-noise',
+        ]
+      : []),
     '--disable-features=DeviceBoundSessions,EnableBoundSessionCredentials',
     '--disk-cache-size=20971520',
     `--force-webrtc-ip-handling-policy=${hasProxy ? 'disable_non_proxied_udp' : 'default_public_interface_only'}`,
   ];
 
-  if (expectedExitIp) {
+  if (expectedExitIp && includeAliasModeFlags) {
     args.push(`--fingerprint-webrtc-ip=${expectedExitIp}`);
   }
   if (platform === 'windows' && process.platform === 'win32') {

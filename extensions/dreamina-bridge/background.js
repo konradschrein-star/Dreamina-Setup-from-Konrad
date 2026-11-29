@@ -347,6 +347,7 @@ async function mainWorldHandler(action, payload) {
       mwebOrigin,
       commerceOrigin,
       detectedRegion,
+      platform: navigator.platform || null,
       pageOrigin: window.location.origin,
     };
   }
