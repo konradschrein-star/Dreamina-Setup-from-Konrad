@@ -61,6 +61,7 @@ To protect user accounts from ByteDance risk flags, the server enforces **Safe P
 - **Gentle jittered polling:** Waits `~18s` before the first status check, polls every `~12s ± 30%` with step-up backoff, reuses one persistent `workspaceId` (no workspace spam), and refreshes live credit balances at most every 15 minutes.
 - **Headed by default:** Desktop launches headed (`DREAMINA_HEADLESS=false`) because `--headless=new` raises ban risk.
 - **Auto-quarantine circuit breaker:** Immediately halts an account on `ACCOUNT_BANNED` or `RISK_CHALLENGE` (6h quarantine) and applies exponential cooldown (`30m -> 4h`) on `RATE_LIMITED`.
+- **Passive FIFO queue & webhooks (v0.4.0):** Async requests (`wait: false` or `queue: true`) automatically queue (`202 status: "queued"`, max `DREAMINA_MAX_QUEUE_DEPTH=25`) when slots are busy or pace-capped, drain strictly 1-by-1 obeying human gaps, support `DELETE /v1/jobs/:id` cancellation, and optionally POST `job.completed` / `job.failed` to `webhookUrl`.
 - **Account safety rules:** Use your home IP or a clean dedicated static ISP IP (never cheap shared VPNs/datacenter IPs), never share one Dreamina account across multiple IPs, and warm up brand-new accounts gently.
 
 - **Option B — API Email/Password Connect (Remote VPS Fallback Only):**

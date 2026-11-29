@@ -166,6 +166,30 @@ curl -X POST http://127.0.0.1:5981/v1/video/generate \
 
 ---
 
+## Passive FIFO Wait Queue & Completion Webhooks (v0.4.0)
+
+Built for **n8n**, **Make**, **Zapier**, and batch Python/Node scripts that want to fire off a batch of videos without tripping rate limits or writing retry loops:
+
+- **Automatic FIFO queueing:** When `wait: false` (or `queue: true`) is passed and all accounts are busy (`concurrency=1`) or resting between jobs, the server enqueues the job (`202 { status: "queued", queuePosition }`, up to `DREAMINA_MAX_QUEUE_DEPTH=25`) and drains it strictly one by one obeying your Safe Passive Mode rest gaps and hourly/daily caps. Pass `"queue": false` if you want immediate `409` fail-fast behavior.
+- **Cancel queued jobs:** Call `DELETE /v1/jobs/<jobId>` to remove any waiting job before it starts.
+- **Completion webhooks:** Pass `"webhookUrl": "https://your-app.com/dreamina-hook"` on `POST /v1/video/generate`. The server validates against private/loopback SSRF and POSTs `job.completed` or `job.failed` JSON (with 1 automatic retry on 5xx/network error) as soon as your video finishes.
+
+```bash
+curl -X POST http://127.0.0.1:5981/v1/video/generate \
+  -H "Authorization: Bearer YOUR_DREAMINA_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "seedance-2.5",
+    "prompt": "Slow dolly across rain-slicked neon alley at dusk",
+    "resolution": "720p",
+    "duration": 5,
+    "wait": false,
+    "webhookUrl": "https://your-n8n-or-app.example.com/webhook/dreamina"
+  }'
+```
+
+---
+
 ## How the Zero-CDP Architecture Works
 
 1. **No Playwright / Patchright / `--remote-debugging-port`:** Launches Chromium with zero DevTools protocol ports, avoiding `Runtime.enable`, `Error.stack` detection traps, and headless `1280x720` leaks.
@@ -192,7 +216,8 @@ curl -X POST http://127.0.0.1:5981/v1/video/generate \
 | `POST` | `/v1/media/upload-video` | Pre-upload a reference video (max 15s) to Dreamina VOD |
 | `POST` | `/v1/media/upload-audio` | Pre-upload a reference audio clip to Dreamina VOD |
 | `POST` | `/v1/video/generate` | Submit T2V, I2V (start/end frames), Omni Reference, or start/end video job |
-| `GET` | `/v1/jobs` & `/v1/jobs/:id` | List or poll durable video jobs |
+| `GET` | `/v1/jobs` & `/v1/jobs/:id` | List or poll durable video jobs (including `queuePosition` when queued) |
+| `DELETE` | `/v1/jobs/:id` | Cancel a queued job before dispatch |
 | `GET` | `/v1/media/:filename` | Stream or download completed MP4 files |
 
 ---

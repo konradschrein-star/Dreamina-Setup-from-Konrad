@@ -96,6 +96,7 @@ class DreaminaJobLedger {
       errorCode: null,
       error: null,
       createdAt: now,
+      startedAt: fields.status === 'queued' ? null : (fields.startedAt || now),
       updatedAt: now,
       completedAt: null,
     };
@@ -181,7 +182,8 @@ class DreaminaJobLedger {
     let oldestDayJobTs = null;
     for (const job of this.jobs.values()) {
       if (job.accountId !== accountId) continue;
-      const ts = Date.parse(job.createdAt || 0);
+      if (job.errorCode === 'CANCELLED') continue;
+      const ts = Date.parse(job.startedAt || job.createdAt || 0);
       if (!Number.isFinite(ts) || ts <= 0) continue;
       if (ts >= oneDayAgo) {
         jobsLastDay += 1;
@@ -335,11 +337,21 @@ class DreaminaJobLedger {
     });
 
     const chosen = candidates[0].acc;
-    const job = this.createJob({
-      ...jobParams,
-      accountId: chosen.id,
-      status: 'submitting',
-    });
+    let job;
+    if (jobParams.existingJobId && this.jobs.has(String(jobParams.existingJobId))) {
+      job = this.updateJob(String(jobParams.existingJobId), {
+        accountId: chosen.id,
+        status: 'submitting',
+        startedAt: new Date().toISOString(),
+      });
+    } else {
+      job = this.createJob({
+        ...jobParams,
+        accountId: chosen.id,
+        status: 'submitting',
+        startedAt: new Date().toISOString(),
+      });
+    }
     return { account: chosen, job, capacity: candidates[0].cap };
   }
 }

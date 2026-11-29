@@ -780,6 +780,7 @@ module.exports = {
   computeCrc32Hex,
   signAwsV4,
   resolveUploadEndpoints,
+  isBlockedPrivateHost,
   resolveMediaInput,
   uploadImageToDreamina,
   uploadVodMediaToDreamina,

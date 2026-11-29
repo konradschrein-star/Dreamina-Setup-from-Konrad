@@ -1,6 +1,6 @@
 {
   "name": "seedance-dreamina-api-project",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "description": "Standalone Seedance 2.5 Dreamina API service powered by Zero-CDP AliasMode Chromium 155 and MV3 Direct-RPC.",
   "engines": {

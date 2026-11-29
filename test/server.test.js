@@ -584,4 +584,201 @@ describe('Seedance Dreamina HTTP API Server', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('queues concurrent async jobs strictly FIFO with concurrency=1, supports DELETE cancel, enforces webhook SSRF guard, and delivers webhooks', async () => {
+    const http = require('node:http');
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-queue-wh-'));
+
+    // Local mock webhook receiver
+    const receivedWebhooks = [];
+    const webhookServer = http.createServer((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        receivedWebhooks.push({ eventHeader: req.headers['x-dreamina-event'], body });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    await new Promise((r) => webhookServer.listen(0, '127.0.0.1', r));
+    const webhookPort = webhookServer.address().port;
+    const webhookUrl = `http://127.0.0.1:${webhookPort}/hook`;
+
+    let seq = 0;
+    let activeNow = 0;
+    let maxObservedConcurrency = 0;
+    const dispatchedPrompts = [];
+    let releaseFirstPoll;
+    const firstPollGate = new Promise((r) => {
+      releaseFirstPoll = r;
+    });
+
+    const app = createApiServer({
+      dataDir: tmpDir,
+      apiKey: 'queue-secret',
+      minJobGapMs: 0,
+      initialPollDelayMs: 0,
+      pollIntervalMs: 5,
+      queuePollMs: 25,
+      maxQueueDepth: 5,
+      allowPrivateWebhooks: true,
+      webhookRetryDelayMs: 10,
+      sessionFactory: async () => ({ async close() {} }),
+      rpcFactory: () => ({
+        async getCredits() {
+          return { vipCredit: 1000, giftCredit: 0, purchaseCredit: 0, totalCredits: 1000, vipLevel: 'ultra' };
+        },
+        async submitVideoGeneration(params) {
+          seq += 1;
+          activeNow += 1;
+          maxObservedConcurrency = Math.max(maxObservedConcurrency, activeNow);
+          dispatchedPrompts.push(params.prompt);
+          return {
+            submitId: `sub-q-${seq}`,
+            taskId: `task-q-${seq}`,
+            historyRecordId: `hist-q-${seq}`,
+            durationSec: params.duration || 4,
+            resolution: params.resolution || '480p',
+            aspectRatio: params.aspectRatio || '16:9',
+            model: params.model || 'seedance-2.5',
+            modelReqKey: 'dreamina_seedance_45_pro',
+            estimatedCredits: 60,
+          };
+        },
+        async pollTask({ submitId }) {
+          if (submitId === 'sub-q-1') {
+            await firstPollGate;
+          }
+          activeNow = Math.max(0, activeNow - 1);
+          return {
+            videoUrl: `https://cdn.example.invalid/${submitId}.mp4`,
+            coverUrl: null,
+            videoId: `vid-${submitId}`,
+            sizeBytes: 32,
+          };
+        },
+        async downloadVideo(_url, destPath) {
+          fs.mkdirSync(path.dirname(destPath), { recursive: true });
+          const fakeMp4 = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypmp42'), Buffer.alloc(16)]);
+          fs.writeFileSync(destPath, fakeMp4);
+          return { destPath, bytes: fakeMp4.length };
+        },
+      }),
+    });
+
+    // Separate server with default allowPrivateWebhooks=false to test SSRF rejection
+    const tmpSsrfDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-ssrf-wh-'));
+    const ssrfApp = createApiServer({
+      dataDir: tmpSsrfDir,
+      apiKey: 'ssrf-secret',
+    });
+
+    await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
+    await new Promise((r) => ssrfApp.server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${app.server.address().port}`;
+    const ssrfBase = `http://127.0.0.1:${ssrfApp.server.address().port}`;
+    const hdrs = { Authorization: 'Bearer queue-secret', 'Content-Type': 'application/json' };
+
+    try {
+      // Private loopback webhook URL must be rejected when allowPrivateWebhooks is false
+      const ssrfRes = await fetch(`${ssrfBase}/v1/video/generate`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer ssrf-secret', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: 'Test SSRF', webhookUrl: 'http://127.0.0.1:9999/internal' }),
+      });
+      assert.equal(ssrfRes.status, 400);
+      assert.equal((await ssrfRes.json()).code, 'INVALID_WEBHOOK_URL');
+
+      // Import single concurrency=1 account
+      await fetch(`${base}/v1/accounts/import`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({
+          accounts: [{ id: 'acc_fifo', status: 'active', creditsRemaining: 1000, maxConcurrency: 1 }],
+        }),
+      });
+
+      // Job 1 starts immediately (running)
+      const r1 = await fetch(`${base}/v1/video/generate`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({ prompt: 'First clip', duration: 4, resolution: '480p', wait: false, webhookUrl }),
+      });
+      assert.equal(r1.status, 202);
+      const j1 = await r1.json();
+      assert.equal(j1.status, 'running');
+
+      // Explicit queue:false fails fast with 409 SLOTS_BUSY
+      const failFast = await fetch(`${base}/v1/video/generate`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({ prompt: 'Fail fast', duration: 4, resolution: '480p', wait: false, queue: false }),
+      });
+      assert.equal(failFast.status, 409);
+
+      // Job 2 and Job 3 auto-queue cleanly in FIFO order
+      const r2 = await fetch(`${base}/v1/video/generate`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({ prompt: 'Second clip', duration: 4, resolution: '480p', wait: false, webhookUrl }),
+      });
+      assert.equal(r2.status, 202);
+      const j2 = await r2.json();
+      assert.equal(j2.status, 'queued');
+      assert.equal(j2.queuePosition, 1);
+
+      const r3 = await fetch(`${base}/v1/video/generate`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({ prompt: 'Third clip (cancel me)', duration: 4, resolution: '480p', wait: false, webhookUrl }),
+      });
+      assert.equal(r3.status, 202);
+      const j3 = await r3.json();
+      assert.equal(j3.status, 'queued');
+      assert.equal(j3.queuePosition, 2);
+
+      // /health and /v1/jobs/:id reflect queue state
+      const health = await fetch(`${base}/health`).then((r) => r.json());
+      assert.equal(health.queuedJobs, 2);
+      const j2Check = await fetch(`${base}/v1/jobs/${j2.jobId}`, { headers: hdrs }).then((r) => r.json());
+      assert.equal(j2Check.job.queuePosition, 1);
+
+      // Cancel Job 3 while queued
+      const cancelRes = await fetch(`${base}/v1/jobs/${j3.jobId}`, { method: 'DELETE', headers: hdrs });
+      assert.equal(cancelRes.status, 200);
+      const cancelJson = await cancelRes.json();
+      assert.equal(cancelJson.status, 'cancelled');
+      assert.equal(cancelJson.job.errorCode, 'CANCELLED');
+
+      // Release Job 1 -> Job 2 should automatically drain and complete strictly after Job 1
+      releaseFirstPoll();
+      let job1Done;
+      let job2Done;
+      for (let i = 0; i < 40; i++) {
+        job1Done = await fetch(`${base}/v1/jobs/${j1.jobId}`, { headers: hdrs }).then((r) => r.json());
+        job2Done = await fetch(`${base}/v1/jobs/${j2.jobId}`, { headers: hdrs }).then((r) => r.json());
+        if (job1Done.job.status === 'completed' && job2Done.job.status === 'completed' && receivedWebhooks.length >= 2) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      assert.equal(job1Done.job.status, 'completed');
+      assert.equal(job2Done.job.status, 'completed');
+      assert.equal(maxObservedConcurrency, 1);
+      assert.deepEqual(dispatchedPrompts, ['First clip', 'Second clip']);
+      assert.equal(receivedWebhooks.length, 2);
+      assert.equal(receivedWebhooks[0].eventHeader, 'job.completed');
+      assert.equal(receivedWebhooks[0].body.jobId, j1.jobId);
+      assert.equal(receivedWebhooks[1].body.jobId, j2.jobId);
+      assert.ok(receivedWebhooks[1].body.mediaUrl.startsWith('/v1/media/'));
+    } finally {
+      await app.close();
+      await ssrfApp.close();
+      await new Promise((r) => webhookServer.close(() => r()));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpSsrfDir, { recursive: true, force: true });
+    }
+  });
 });

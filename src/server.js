@@ -16,6 +16,7 @@ const path = require('node:path');
 const { DreaminaBridgeSession } = require('./lib/dreamina-bridge-host');
 const { loginDreaminaAccount } = require('./lib/dreamina-auth');
 const { DreaminaDirectRpc, DreaminaRpcError } = require('./lib/dreamina-direct-rpc');
+const { isBlockedPrivateHost } = require('./lib/dreamina-uploader');
 const { listSupportedModels, estimateGenerationCost } = require('./lib/dreamina-pricing');
 const { computeAccountDispatchJitterMs } = require('./lib/fingerprint-guard');
 const { DreaminaJobLedger } = require('./lib/job-ledger');
@@ -40,6 +41,77 @@ const DEFAULT_MAX_JOB_GAP_MS = 65 * 1000;
 const DEFAULT_INITIAL_POLL_DELAY_MS = 18 * 1000;
 const DEFAULT_POLL_INTERVAL_MS = 12 * 1000;
 const DEFAULT_CREDIT_REFRESH_INTERVAL_MS = 15 * 60 * 1000;
+const DEFAULT_MAX_QUEUE_DEPTH = 25;
+const DEFAULT_QUEUE_POLL_MS = 2000;
+
+function validateWebhookUrl(rawUrl, { allowPrivate = false } = {}) {
+  if (rawUrl === undefined || rawUrl === null || rawUrl === '') return null;
+  if (typeof rawUrl !== 'string') {
+    throw Object.assign(new Error('webhookUrl must be an HTTP(S) URL string'), {
+      code: 'INVALID_WEBHOOK_URL',
+      statusCode: 400,
+    });
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw Object.assign(new Error('webhookUrl is not a valid URL'), {
+      code: 'INVALID_WEBHOOK_URL',
+      statusCode: 400,
+    });
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw Object.assign(new Error('webhookUrl must use http:// or https://'), {
+      code: 'INVALID_WEBHOOK_URL',
+      statusCode: 400,
+    });
+  }
+  if (!allowPrivate && isBlockedPrivateHost(parsed.hostname)) {
+    throw Object.assign(new Error(`Refusing webhookUrl targeting private or loopback host: ${parsed.hostname}`), {
+      code: 'INVALID_WEBHOOK_URL',
+      statusCode: 400,
+    });
+  }
+  return parsed.toString();
+}
+
+async function deliverWebhook(webhookUrl, payload, { fetchImpl = fetch, retryDelayMs = 1000, timeoutMs = 10000 } = {}) {
+  if (!webhookUrl) return { ok: false, skipped: true };
+  const body = JSON.stringify(payload);
+  const maxAttempts = 2;
+  let lastError = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const resp = await fetchImpl(webhookUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'seedance-dreamina-api/0.4.0',
+          'X-Dreamina-Event': String(payload.event || 'job.updated'),
+        },
+        body,
+        signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined,
+      });
+      if (resp && resp.ok) {
+        return { ok: true, status: resp.status, attempts: attempt };
+      }
+      const status = Number(resp?.status) || 0;
+      lastError = new Error(`Webhook HTTP ${status}`);
+      if (status >= 400 && status < 500) {
+        return { ok: false, status, attempts: attempt, error: lastError.message };
+      }
+    } catch (err) {
+      lastError = err;
+    }
+    if (attempt < maxAttempts && retryDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, retryDelayMs));
+    }
+  }
+  return { ok: false, attempts: maxAttempts, error: lastError ? redact(lastError.message) : 'Webhook delivery failed' };
+}
 
 /**
  * Loads key=value pairs from a local `.env` file without overriding existing process.env vars.
@@ -422,6 +494,20 @@ function createApiServer(options = {}) {
     options.creditRefreshIntervalMs !== undefined
       ? Math.max(0, Number(options.creditRefreshIntervalMs) || 0)
       : DEFAULT_CREDIT_REFRESH_INTERVAL_MS;
+  const maxQueueDepth =
+    options.maxQueueDepth !== undefined
+      ? Math.max(0, Number(options.maxQueueDepth) || 0)
+      : process.env.DREAMINA_MAX_QUEUE_DEPTH !== undefined
+      ? Math.max(0, Number(process.env.DREAMINA_MAX_QUEUE_DEPTH) || 0)
+      : DEFAULT_MAX_QUEUE_DEPTH;
+  const queuePollMs =
+    options.queuePollMs !== undefined
+      ? Math.max(15, Number(options.queuePollMs) || DEFAULT_QUEUE_POLL_MS)
+      : DEFAULT_QUEUE_POLL_MS;
+  const allowPrivateWebhooks = Boolean(options.allowPrivateWebhooks);
+  const webhookRetryDelayMs =
+    options.webhookRetryDelayMs !== undefined ? Math.max(0, Number(options.webhookRetryDelayMs) || 0) : 1000;
+  const webhookFetch = typeof options.webhookFetch === 'function' ? options.webhookFetch : fetch;
 
   const jobLedger = new DreaminaJobLedger(dataDir, {
     defaultMaxConcurrency,
@@ -435,7 +521,48 @@ function createApiServer(options = {}) {
   const lastDispatchAt = new Map();
   const lastCreditRefreshAt = new Map();
   const backgroundTasks = new Set();
+  const pendingQueue = [];
+  let queueTimer = null;
+  let pumpingQueue = false;
+  let closed = false;
   const loginFn = typeof options.loginFn === 'function' ? options.loginFn : loginDreaminaAccount;
+
+  function trackBackground(promise) {
+    backgroundTasks.add(promise);
+    promise.finally(() => backgroundTasks.delete(promise));
+    return promise;
+  }
+
+  function dispatchWebhookAsync(webhookUrl, event, job, extra = {}) {
+    if (!webhookUrl) return;
+    const payload = {
+      event,
+      timestamp: new Date().toISOString(),
+      jobId: job.jobId,
+      accountId: job.accountId || null,
+      status: job.status,
+      model: job.model,
+      resolution: job.resolution,
+      durationSec: job.durationSec,
+      aspectRatio: job.aspectRatio,
+      submitId: job.submitId || null,
+      videoUrl: job.videoUrl || null,
+      coverUrl: job.coverUrl || null,
+      mediaUrl: job.mediaUrl || null,
+      sizeBytes: job.sizeBytes || null,
+      estimatedCredits: job.estimatedCredits ?? null,
+      creditsSpent: job.creditsSpent ?? null,
+      errorCode: job.errorCode || null,
+      error: job.error || null,
+      ...extra,
+    };
+    trackBackground(
+      deliverWebhook(webhookUrl, payload, {
+        fetchImpl: webhookFetch,
+        retryDelayMs: webhookRetryDelayMs,
+      }).catch(() => {})
+    );
+  }
 
   function isAuthorized(req) {
     if (!apiKey) return true;
@@ -670,6 +797,8 @@ function createApiServer(options = {}) {
       availableCredits,
       totalSlots,
       activeJobs: activeJobsCount,
+      queuedJobs: pendingQueue.length,
+      maxQueueDepth,
       freeSlots: Math.max(0, totalSlots - activeJobsCount),
       proxies: {
         total: poolStatus.total,
@@ -680,7 +809,7 @@ function createApiServer(options = {}) {
     };
   }
 
-  async function finalizeJobExecution({ account, rpc, job, pollParams, download, creditsBefore }) {
+  async function finalizeJobExecution({ account, rpc, job, pollParams, download, creditsBefore, webhookUrl = null }) {
     try {
       const result = await rpc.pollTask({
         submitId: pollParams.submitId,
@@ -742,15 +871,139 @@ function createApiServer(options = {}) {
         sizeBytes: bytes,
         creditsSpent,
       });
+      dispatchWebhookAsync(webhookUrl, 'job.completed', updatedJob, { creditsRemainingAfter: creditsAfter });
       return { job: updatedJob, creditsAfter };
     } catch (err) {
       handleRpcFailure(account.id, err);
-      jobLedger.updateJob(job.jobId, {
+      const failedJob = jobLedger.updateJob(job.jobId, {
         status: 'failed',
         errorCode: err.code || 'GENERATION_FAILED',
         error: redact(err.message || String(err)),
       });
+      dispatchWebhookAsync(webhookUrl, 'job.failed', failedJob || job);
       throw err;
+    } finally {
+      scheduleQueuePump(0);
+    }
+  }
+
+  async function waitPassiveHumanGap(accountId) {
+    if (minJobGapMs > 0) {
+      const jitterMs = computeAccountDispatchJitterMs(
+        accountId,
+        lastDispatchAt.get(accountId),
+        Date.now(),
+        minJobGapMs,
+        maxJobGapMs
+      );
+      if (jitterMs > 0) {
+        await new Promise((r) => setTimeout(r, jitterMs));
+      }
+    }
+    lastDispatchAt.set(accountId, Date.now());
+  }
+
+  function scheduleQueuePump(delayMs = queuePollMs) {
+    if (closed || pendingQueue.length === 0) return;
+    if (queueTimer) {
+      if (delayMs > 0) return;
+      clearTimeout(queueTimer);
+      queueTimer = null;
+    }
+    queueTimer = setTimeout(() => {
+      queueTimer = null;
+      pumpQueue().catch(() => {});
+    }, Math.max(0, delayMs));
+    if (typeof queueTimer.unref === 'function') {
+      queueTimer.unref();
+    }
+  }
+
+  async function runQueuedJob(lease, item) {
+    const { account, job } = lease;
+    const creditsBefore = Number(account.creditsRemaining) || 0;
+    try {
+      await waitPassiveHumanGap(account.id);
+      if (closed) return;
+      const session = await getOrOpenSession(account, {
+        headed: Boolean(item.headed),
+        skipProxyPreflight: Boolean(item.skipProxyPreflight || !account.proxy),
+      });
+      const rpc = buildRpc(account, session);
+      const submitted = await rpc.submitVideoGeneration(item.submitParams);
+      persistRpcMetadata(account.id, rpc);
+
+      const runningJob = jobLedger.updateJob(job.jobId, {
+        status: 'running',
+        submitId: submitted.submitId,
+        taskId: submitted.taskId,
+        historyRecordId: submitted.historyRecordId,
+      });
+
+      await finalizeJobExecution({
+        account,
+        rpc,
+        job: runningJob,
+        pollParams: {
+          submitId: submitted.submitId,
+          historyRecordId: submitted.historyRecordId,
+          timeoutMs: item.pollOptions.timeoutMs,
+          pollIntervalMs: item.pollOptions.pollIntervalMs,
+        },
+        download: item.download,
+        creditsBefore,
+        webhookUrl: item.webhookUrl,
+      });
+    } catch (err) {
+      handleRpcFailure(account.id, err);
+      const cur = jobLedger.getJob(job.jobId);
+      if (!cur || cur.status !== 'failed') {
+        const failedJob = jobLedger.updateJob(job.jobId, {
+          status: 'failed',
+          errorCode: err.code || 'SUBMISSION_FAILED',
+          error: redact(err.message || String(err)),
+        });
+        dispatchWebhookAsync(item.webhookUrl, 'job.failed', failedJob || job);
+      }
+    } finally {
+      scheduleQueuePump(0);
+    }
+  }
+
+  async function pumpQueue() {
+    if (closed || pumpingQueue || pendingQueue.length === 0) return;
+    pumpingQueue = true;
+    try {
+      while (!closed && pendingQueue.length > 0) {
+        const head = pendingQueue[0];
+        let lease;
+        try {
+          lease = jobLedger.acquireAccountAndCreateJob(Array.from(store.accounts.values()), {
+            ...head.leaseParams,
+            existingJobId: head.jobId,
+          });
+        } catch (leaseErr) {
+          if (leaseErr.reason === 'SLOTS_BUSY' || leaseErr.reason === 'ACCOUNT_PACE_LIMIT') {
+            break;
+          }
+          // Permanent failure (e.g., all accounts exhausted/banned) -> fail this queued job cleanly
+          pendingQueue.shift();
+          const failedJob = jobLedger.updateJob(head.jobId, {
+            status: 'failed',
+            errorCode: leaseErr.code || 'NO_ELIGIBLE_ACCOUNT',
+            error: redact(leaseErr.message || 'No eligible account available'),
+          });
+          dispatchWebhookAsync(head.webhookUrl, 'job.failed', failedJob || { jobId: head.jobId, status: 'failed' });
+          continue;
+        }
+        pendingQueue.shift();
+        trackBackground(runQueuedJob(lease, head).catch(() => {}));
+      }
+    } finally {
+      pumpingQueue = false;
+      if (!closed && pendingQueue.length > 0) {
+        scheduleQueuePump(queuePollMs);
+      }
     }
   }
 
@@ -767,6 +1020,7 @@ function createApiServer(options = {}) {
           zeroCdp: true,
           activeSessions: activeSessions.size,
           activeJobs: summary.activeJobs,
+          queuedJobs: summary.queuedJobs,
           totalAccounts: summary.totalAccounts,
           eligibleAccounts: summary.eligibleAccounts,
           availableCredits: summary.availableCredits,
@@ -1082,7 +1336,37 @@ function createApiServer(options = {}) {
           sendJson(res, 404, { ok: false, error: 'Job not found' });
           return;
         }
-        sendJson(res, 200, { ok: true, job });
+        const qIdx = job.status === 'queued' ? pendingQueue.findIndex((q) => q.jobId === job.jobId) : -1;
+        sendJson(res, 200, {
+          ok: true,
+          job: qIdx >= 0 ? { ...job, queuePosition: qIdx + 1 } : job,
+        });
+        return;
+      }
+
+      if (req.method === 'DELETE' && jobMatch) {
+        const jobId = jobMatch[1];
+        const qIdx = pendingQueue.findIndex((q) => q.jobId === jobId);
+        if (qIdx >= 0) {
+          pendingQueue.splice(qIdx, 1);
+          const cancelledJob = jobLedger.updateJob(jobId, {
+            status: 'failed',
+            errorCode: 'CANCELLED',
+            error: 'Cancelled by caller while queued',
+          });
+          sendJson(res, 200, { ok: true, jobId, status: 'cancelled', job: cancelledJob });
+          return;
+        }
+        const existing = jobLedger.getJob(jobId);
+        if (!existing) {
+          sendJson(res, 404, { ok: false, code: 'JOB_NOT_FOUND', error: 'Job not found' });
+          return;
+        }
+        sendJson(res, 409, {
+          ok: false,
+          code: 'JOB_NOT_QUEUED',
+          error: `Job is currently "${existing.status}" and cannot be cancelled`,
+        });
         return;
       }
 
@@ -1237,6 +1521,20 @@ function createApiServer(options = {}) {
           return;
         }
 
+        let webhookUrl = null;
+        try {
+          webhookUrl = validateWebhookUrl(body.webhookUrl || body.webhook_url || null, {
+            allowPrivate: allowPrivateWebhooks,
+          });
+        } catch (whErr) {
+          sendJson(res, whErr.statusCode || 400, {
+            ok: false,
+            code: whErr.code || 'INVALID_WEBHOOK_URL',
+            error: redact(whErr.message),
+          });
+          return;
+        }
+
         const cost = estimateGenerationCost({
           model: body.model || 'seedance-2.5',
           resolution: body.resolution || '480p',
@@ -1244,22 +1542,105 @@ function createApiServer(options = {}) {
           hasInputVideo,
         });
 
-        let lease;
-        try {
-          lease = jobLedger.acquireAccountAndCreateJob(Array.from(store.accounts.values()), {
-            accountId: body.accountId || null,
-            accountIds: Array.isArray(body.accountIds) ? body.accountIds : null,
-            ownerId: body.ownerId || null,
-            prompt: promptText,
+        const leaseParams = {
+          accountId: body.accountId || null,
+          accountIds: Array.isArray(body.accountIds) ? body.accountIds : null,
+          ownerId: body.ownerId || null,
+          prompt: promptText,
+          model: cost.model,
+          modelReqKey: cost.modelReqKey,
+          resolution: cost.resolution,
+          durationSec: cost.durationSec,
+          aspectRatio: body.aspectRatio || '16:9',
+          estimatedCredits: body.enableUnlimited ? 0 : cost.creditsRequired,
+          enableUnlimited: Boolean(body.enableUnlimited),
+        };
+        const submitParams = {
+          prompt: promptText,
+          duration: cost.durationSec,
+          resolution: cost.resolution,
+          aspectRatio: body.aspectRatio,
+          model: cost.model,
+          seed: body.seed,
+          enableUnlimited: Boolean(body.enableUnlimited),
+          workspaceId: body.workspaceId,
+          functionMode: body.functionMode,
+          firstFrame: firstFrameInput,
+          lastFrame: lastFrameInput,
+          referenceImages,
+          referenceVideos,
+          referenceAudios,
+          startVideo: startVideoInput,
+          endVideo: endVideoInput,
+          editVideo: editVideoInput,
+          editStartMs: body.editStartMs,
+          editEndMs: body.editEndMs,
+          allowLocalFiles: options.allowLocalFiles !== false,
+        };
+        const shouldQueue = body.queue === false ? false : body.queue === true ? true : body.wait === false;
+
+        const enqueuePendingJob = (reason) => {
+          if (maxQueueDepth <= 0 || pendingQueue.length >= maxQueueDepth) {
+            sendJson(res, 429, {
+              ok: false,
+              code: 'QUEUE_FULL',
+              reason,
+              queuedJobs: pendingQueue.length,
+              maxQueueDepth,
+              error: `Passive wait queue is full (${pendingQueue.length}/${maxQueueDepth}). Retry later or cancel queued jobs.`,
+            });
+            return;
+          }
+          const queuedJob = jobLedger.createJob({
+            ...leaseParams,
+            accountId: null,
+            status: 'queued',
+          });
+          pendingQueue.push({
+            jobId: queuedJob.jobId,
+            leaseParams,
+            submitParams,
+            pollOptions: {
+              timeoutMs: body.timeoutMs,
+              pollIntervalMs: body.pollIntervalMs,
+            },
+            download: body.download,
+            webhookUrl,
+            headed: Boolean(body.headed),
+            skipProxyPreflight: Boolean(body.skipProxyPreflight),
+            enqueuedAt: Date.now(),
+          });
+          const queuePosition = pendingQueue.length;
+          scheduleQueuePump(queuePollMs);
+          sendJson(res, 202, {
+            ok: true,
+            jobId: queuedJob.jobId,
+            status: 'queued',
+            queuePosition,
+            queuedJobs: pendingQueue.length,
+            reason,
             model: cost.model,
-            modelReqKey: cost.modelReqKey,
             resolution: cost.resolution,
             durationSec: cost.durationSec,
-            aspectRatio: body.aspectRatio || '16:9',
-            estimatedCredits: body.enableUnlimited ? 0 : cost.creditsRequired,
-            enableUnlimited: Boolean(body.enableUnlimited),
+            aspectRatio: leaseParams.aspectRatio,
+            estimatedCredits: queuedJob.estimatedCredits,
           });
+        };
+
+        // Preserve strict FIFO ordering when jobs are already waiting in the passive queue
+        if (shouldQueue && pendingQueue.length > 0) {
+          enqueuePendingJob('QUEUE_FIFO');
+          return;
+        }
+
+        let lease;
+        try {
+          lease = jobLedger.acquireAccountAndCreateJob(Array.from(store.accounts.values()), leaseParams);
         } catch (leaseErr) {
+          if (shouldQueue && (leaseErr.reason === 'SLOTS_BUSY' || leaseErr.reason === 'ACCOUNT_PACE_LIMIT')) {
+            enqueuePendingJob(leaseErr.reason);
+            return;
+          }
           sendJson(res, leaseErr.statusCode || 409, {
             ok: false,
             code: leaseErr.code || 'NO_ELIGIBLE_ACCOUNT',
@@ -1274,47 +1655,14 @@ function createApiServer(options = {}) {
         const creditsBefore = Number(account.creditsRemaining) || 0;
 
         try {
-          if (minJobGapMs > 0) {
-            const jitterMs = computeAccountDispatchJitterMs(
-              account.id,
-              lastDispatchAt.get(account.id),
-              Date.now(),
-              minJobGapMs,
-              maxJobGapMs
-            );
-            if (jitterMs > 0) {
-              await new Promise((r) => setTimeout(r, jitterMs));
-            }
-          }
-          lastDispatchAt.set(account.id, Date.now());
+          await waitPassiveHumanGap(account.id);
 
           const session = await getOrOpenSession(account, {
             headed: Boolean(body.headed),
             skipProxyPreflight: Boolean(body.skipProxyPreflight || !account.proxy),
           });
           const rpc = buildRpc(account, session);
-          const submitted = await rpc.submitVideoGeneration({
-            prompt: promptText,
-            duration: cost.durationSec,
-            resolution: cost.resolution,
-            aspectRatio: body.aspectRatio,
-            model: cost.model,
-            seed: body.seed,
-            enableUnlimited: Boolean(body.enableUnlimited),
-            workspaceId: body.workspaceId,
-            functionMode: body.functionMode,
-            firstFrame: firstFrameInput,
-            lastFrame: lastFrameInput,
-            referenceImages,
-            referenceVideos,
-            referenceAudios,
-            startVideo: startVideoInput,
-            endVideo: endVideoInput,
-            editVideo: editVideoInput,
-            editStartMs: body.editStartMs,
-            editEndMs: body.editEndMs,
-            allowLocalFiles: options.allowLocalFiles !== false,
-          });
+          const submitted = await rpc.submitVideoGeneration(submitParams);
           persistRpcMetadata(account.id, rpc);
 
           const runningJob = jobLedger.updateJob(job.jobId, {
@@ -1325,21 +1673,22 @@ function createApiServer(options = {}) {
           });
 
           if (body.wait === false) {
-            const bgPromise = finalizeJobExecution({
-              account,
-              rpc,
-              job: runningJob,
-              pollParams: {
-                submitId: submitted.submitId,
-                historyRecordId: submitted.historyRecordId,
-                timeoutMs: body.timeoutMs,
-                pollIntervalMs: body.pollIntervalMs,
-              },
-              download: body.download,
-              creditsBefore,
-            }).catch(() => {});
-            backgroundTasks.add(bgPromise);
-            bgPromise.finally(() => backgroundTasks.delete(bgPromise));
+            trackBackground(
+              finalizeJobExecution({
+                account,
+                rpc,
+                job: runningJob,
+                pollParams: {
+                  submitId: submitted.submitId,
+                  historyRecordId: submitted.historyRecordId,
+                  timeoutMs: body.timeoutMs,
+                  pollIntervalMs: body.pollIntervalMs,
+                },
+                download: body.download,
+                creditsBefore,
+                webhookUrl,
+              }).catch(() => {})
+            );
 
             sendJson(res, 202, {
               ok: true,
@@ -1365,6 +1714,7 @@ function createApiServer(options = {}) {
             },
             download: body.download,
             creditsBefore,
+            webhookUrl,
           });
 
           sendJson(res, 200, {
@@ -1391,11 +1741,13 @@ function createApiServer(options = {}) {
           });
         } catch (err) {
           handleRpcFailure(account.id, err);
-          jobLedger.updateJob(job.jobId, {
+          const failedJob = jobLedger.updateJob(job.jobId, {
             status: 'failed',
             errorCode: err.code || 'SUBMISSION_FAILED',
             error: redact(err.message || String(err)),
           });
+          dispatchWebhookAsync(webhookUrl, 'job.failed', failedJob || job);
+          scheduleQueuePump(0);
           const mapped = mapRpcErrorToHttp(err);
           sendJson(res, mapped.status, {
             ok: false,
@@ -1422,6 +1774,11 @@ function createApiServer(options = {}) {
     jobLedger,
     activeSessions,
     async close() {
+      closed = true;
+      if (queueTimer) {
+        clearTimeout(queueTimer);
+        queueTimer = null;
+      }
       if (backgroundTasks.size > 0) {
         await Promise.race([
           Promise.allSettled(Array.from(backgroundTasks)),
@@ -1447,7 +1804,7 @@ if (require.main === module) {
       process.env.DREAMINA_HEADLESS === 'true' ||
       (process.env.DREAMINA_HEADLESS !== 'false' && process.platform === 'linux' && !process.env.DISPLAY);
     console.log(
-      `[SeedanceDreaminaAPI] Listening on http://${host}:${port} (Zero-CDP Safe Passive Mode: concurrency=${app.jobLedger.defaultMaxConcurrency}, max/hr=${app.jobLedger.maxJobsPerHour}, max/day=${app.jobLedger.maxJobsPerDay}, headless=${isHeadless})`
+      `[SeedanceDreaminaAPI] Listening on http://${host}:${port} (Zero-CDP Safe Passive Mode: concurrency=${app.jobLedger.defaultMaxConcurrency}, max/hr=${app.jobLedger.maxJobsPerHour}, max/day=${app.jobLedger.maxJobsPerDay}, maxQueue=${process.env.DREAMINA_MAX_QUEUE_DEPTH || DEFAULT_MAX_QUEUE_DEPTH}, headless=${isHeadless})`
     );
     console.warn(
       '[SeedanceDreaminaAPI] DISCLAIMER (USE AT YOUR OWN RISK): Unofficial tool not affiliated with ByteDance/CapCut/Dreamina. Automation may violate platform ToS and cause account bans or lost credits. Provided AS IS with zero liability.'
@@ -1469,5 +1826,7 @@ if (require.main === module) {
 module.exports = {
   DreaminaAccountStore,
   createApiServer,
+  deliverWebhook,
   loadEnvFile,
+  validateWebhookUrl,
 };
