@@ -183,6 +183,19 @@ describe('dreamina-direct-rpc: Signature, Payloads & Direct-RPC Client', () => {
       () => classifyDreaminaResponse({ ok: true, json: { ret: '7001', errmsg: 'safety policy violation' } }, 'test'),
       (e) => e.code === 'SAFETY_REJECTED'
     );
+    // Regression: "Can't generate..." contains "rate" substring and MUST NOT trigger RATE_LIMITED
+    assert.throws(
+      () => classifyDreaminaResponse({ ok: true, json: { ret: '5000', errmsg: "Can't generate this video due to prompt restrictions" } }, 'test'),
+      (e) => e.code === 'SAFETY_REJECTED'
+    );
+    assert.throws(
+      () => classifyDreaminaResponse({ ok: true, json: { ret: '5001', errmsg: 'Failed to generate video with invalid aspect' } }, 'test'),
+      (e) => e.code === 'API_ERROR'
+    );
+    assert.throws(
+      () => classifyDreaminaResponse({ ok: true, json: { ret: '429', errmsg: 'Rate limit exceeded, too many requests' } }, 'test'),
+      (e) => e.code === 'RATE_LIMITED'
+    );
   });
 
   it('extracts video URL and metadata from history entry and runs mocked Direct-RPC lifecycle', async () => {

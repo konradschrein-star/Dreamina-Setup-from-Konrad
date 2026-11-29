@@ -781,4 +781,105 @@ describe('Seedance Dreamina HTTP API Server', () => {
       fs.rmSync(tmpSsrfDir, { recursive: true, force: true });
     }
   });
+
+  it('recovers previously POLL_TIMEOUT jobs via /v1/jobs/recover and delivers the finished MP4', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-timeout-rec-'));
+    let pollCalls = 0;
+
+    const app = createApiServer({
+      dataDir: tmpDir,
+      apiKey: 'rec-secret',
+      minJobGapMs: 0,
+      initialPollDelayMs: 0,
+      pollIntervalMs: 5,
+      recoveryThrottleMs: 0,
+      sessionFactory: async () => ({ async close() {} }),
+      rpcFactory: () => ({
+        async getCredits() {
+          return { vipCredit: 500, giftCredit: 0, purchaseCredit: 0, totalCredits: 500, vipLevel: 'ultra' };
+        },
+        async submitVideoGeneration() {
+          return {
+            submitId: 'sub-timeout-recover-1',
+            taskId: 'task-rec-1',
+            historyRecordId: 'hist-rec-1',
+            durationSec: 30,
+            resolution: '480p',
+            aspectRatio: '16:9',
+            model: 'seedance-2.5',
+            modelReqKey: 'dreamina_seedance_45_pro',
+            estimatedCredits: 600,
+          };
+        },
+        async pollTask() {
+          pollCalls += 1;
+          if (pollCalls === 1) {
+            throw new DreaminaRpcError('POLL_TIMEOUT', 'timed out first time', { retryable: true });
+          }
+          return {
+            videoUrl: 'https://cdn.example.invalid/recovered.mp4',
+            coverUrl: null,
+            videoId: 'vid-rec-1',
+            sizeBytes: 32,
+          };
+        },
+        async downloadVideo(_url, destPath) {
+          fs.mkdirSync(path.dirname(destPath), { recursive: true });
+          const fakeMp4 = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypmp42'), Buffer.alloc(16)]);
+          fs.writeFileSync(destPath, fakeMp4);
+          return { destPath, bytes: fakeMp4.length };
+        },
+      }),
+    });
+
+    await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${app.server.address().port}`;
+    const hdrs = { Authorization: 'Bearer rec-secret', 'Content-Type': 'application/json' };
+
+    try {
+      await fetch(`${base}/v1/accounts/import`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({
+          accounts: [{ id: 'acc_rec', status: 'active', creditsRemaining: 1000, maxConcurrency: 1 }],
+        }),
+      });
+
+      const gen = await fetch(`${base}/v1/video/generate`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({ prompt: 'Long 30s clip', duration: 30, resolution: '480p', wait: false }),
+      }).then((r) => r.json());
+      assert.equal(gen.ok, true);
+
+      // Wait until first poll times out -> POLL_TIMEOUT
+      let timedOutJob;
+      for (let i = 0; i < 20; i++) {
+        timedOutJob = await fetch(`${base}/v1/jobs/${gen.jobId}`, { headers: hdrs }).then((r) => r.json());
+        if (timedOutJob.job.status === 'failed' && timedOutJob.job.errorCode === 'POLL_TIMEOUT') break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(timedOutJob.job.errorCode, 'POLL_TIMEOUT');
+
+      // Explicit recovery (or automatic recovery triggered on GET) finishes and delivers the MP4!
+      await fetch(`${base}/v1/jobs/recover`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({ includeTimedOut: true }),
+      });
+
+      let recovered;
+      for (let i = 0; i < 30; i++) {
+        recovered = await fetch(`${base}/v1/jobs/${gen.jobId}`, { headers: hdrs }).then((r) => r.json());
+        if (recovered.job.status === 'completed') break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(recovered.job.status, 'completed');
+      assert.equal(recovered.job.errorCode, null);
+      assert.equal(recovered.job.mediaUrl, '/v1/media/sub-timeout-recover-1.mp4');
+    } finally {
+      await app.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

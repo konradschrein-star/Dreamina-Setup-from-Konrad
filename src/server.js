@@ -41,6 +41,7 @@ const DEFAULT_MIN_JOB_GAP_MS = 35 * 1000;
 const DEFAULT_MAX_JOB_GAP_MS = 65 * 1000;
 const DEFAULT_INITIAL_POLL_DELAY_MS = 18 * 1000;
 const DEFAULT_POLL_INTERVAL_MS = 12 * 1000;
+const DEFAULT_POLL_TIMEOUT_MS = 30 * 60 * 1000;
 const DEFAULT_CREDIT_REFRESH_INTERVAL_MS = 15 * 60 * 1000;
 const DEFAULT_MAX_QUEUE_DEPTH = 25;
 const DEFAULT_QUEUE_POLL_MS = 2000;
@@ -500,6 +501,14 @@ function createApiServer(options = {}) {
       : process.env.DREAMINA_INITIAL_POLL_DELAY_MS !== undefined
       ? Math.max(0, Number(process.env.DREAMINA_INITIAL_POLL_DELAY_MS) || 0)
       : DEFAULT_INITIAL_POLL_DELAY_MS;
+  const defaultPollTimeoutMs =
+    options.pollTimeoutMs !== undefined
+      ? Math.max(1000, Number(options.pollTimeoutMs) || DEFAULT_POLL_TIMEOUT_MS)
+      : Number(process.env.DREAMINA_POLL_TIMEOUT_MS) > 0
+      ? Number(process.env.DREAMINA_POLL_TIMEOUT_MS)
+      : DEFAULT_POLL_TIMEOUT_MS;
+  const recoveryThrottleMs =
+    options.recoveryThrottleMs !== undefined ? Math.max(0, Number(options.recoveryThrottleMs) || 0) : 30000;
   const creditRefreshIntervalMs =
     options.creditRefreshIntervalMs !== undefined
       ? Math.max(0, Number(options.creditRefreshIntervalMs) || 0)
@@ -554,6 +563,8 @@ function createApiServer(options = {}) {
   const lastDispatchAt = new Map();
   const lastCreditRefreshAt = new Map();
   const backgroundTasks = new Set();
+  const recoveringJobIds = new Set();
+  const lastRecoveryAttemptAt = new Map();
   const pendingQueue = [];
   let queueTimer = null;
   let pumpingQueue = false;
@@ -855,11 +866,10 @@ function createApiServer(options = {}) {
 
   async function finalizeJobExecution({ account, rpc, job, pollParams, download, creditsBefore, webhookUrl = null }) {
     try {
-      const defaultTimeoutMs = (Number(job.durationSec) || 5) >= 15 ? 900000 : 600000;
       const result = await rpc.pollTask({
         submitId: pollParams.submitId,
         historyRecordId: pollParams.historyRecordId,
-        timeoutMs: Number(pollParams.timeoutMs) || defaultTimeoutMs,
+        timeoutMs: Number(pollParams.timeoutMs) || defaultPollTimeoutMs,
         pollIntervalMs: Number(pollParams.pollIntervalMs) || defaultPollIntervalMs,
         initialDelayMs:
           pollParams.initialDelayMs !== undefined ? Number(pollParams.initialDelayMs) : defaultInitialPollDelayMs,
@@ -915,6 +925,8 @@ function createApiServer(options = {}) {
         mediaUrl,
         sizeBytes: bytes,
         creditsSpent,
+        errorCode: null,
+        error: null,
       });
       dispatchWebhookAsync(webhookUrl, 'job.completed', updatedJob, { creditsRemainingAfter: creditsAfter });
       return { job: updatedJob, creditsAfter };
@@ -930,6 +942,38 @@ function createApiServer(options = {}) {
     } finally {
       scheduleQueuePump(0);
     }
+  }
+
+  function triggerBackgroundJobRecovery(job, { timeoutMs = 60000 } = {}) {
+    if (!job || !job.submitId || !job.accountId) return false;
+    if (recoveringJobIds.has(job.jobId)) return false;
+    const account = store.get(job.accountId);
+    if (!account) return false;
+    recoveringJobIds.add(job.jobId);
+    lastRecoveryAttemptAt.set(job.jobId, Date.now());
+    const p = (async () => {
+      const session = await getOrOpenSession(account, { skipProxyPreflight: !account.proxy });
+      const rpc = buildRpc(account, session);
+      await finalizeJobExecution({
+        account,
+        rpc,
+        job,
+        pollParams: {
+          submitId: job.submitId,
+          historyRecordId: job.historyRecordId,
+          initialDelayMs: 0,
+          timeoutMs,
+        },
+        download: true,
+        creditsBefore: Number(account.creditsRemaining) || 0,
+      });
+    })()
+      .catch(() => {})
+      .finally(() => {
+        recoveringJobIds.delete(job.jobId);
+      });
+    trackBackground(p);
+    return true;
   }
 
   async function waitPassiveHumanGap(accountId) {
@@ -1486,6 +1530,14 @@ function createApiServer(options = {}) {
           sendJson(res, 404, { ok: false, error: 'Job not found' });
           return;
         }
+        // If a job previously timed out while Dreamina was still rendering, lazily check
+        // Dreamina history (throttled) so the finished MP4 still gets delivered instead of lost.
+        if (job.status === 'failed' && job.errorCode === 'POLL_TIMEOUT' && job.submitId && job.accountId) {
+          const lastTry = lastRecoveryAttemptAt.get(job.jobId) || 0;
+          if (!recoveringJobIds.has(job.jobId) && Date.now() - lastTry >= recoveryThrottleMs) {
+            triggerBackgroundJobRecovery(job, { timeoutMs: 30000 });
+          }
+        }
         const qIdx = job.status === 'queued' ? pendingQueue.findIndex((q) => q.jobId === job.jobId) : -1;
         sendJson(res, 200, {
           ok: true,
@@ -1521,26 +1573,16 @@ function createApiServer(options = {}) {
       }
 
       if (req.method === 'POST' && pathname === '/v1/jobs/recover') {
-        const recoverable = jobLedger.getRecoverableJobs();
+        const body = await readJsonBody(req).catch(() => ({}));
+        const includeTimedOut = Boolean(body.includeTimedOut);
+        const targetJobIds = Array.isArray(body.jobIds) ? body.jobIds : null;
+        const recoveryTimeoutMs = Number(body.timeoutMs) || defaultPollTimeoutMs;
+        const recoverable = jobLedger.getRecoverableJobs({ includeTimedOut, jobIds: targetJobIds });
         const recoveredIds = [];
         for (const job of recoverable) {
-          const account = store.get(job.accountId);
-          if (!account) continue;
-          const p = (async () => {
-            const session = await getOrOpenSession(account, { skipProxyPreflight: !account.proxy });
-            const rpc = buildRpc(account, session);
-            await finalizeJobExecution({
-              account,
-              rpc,
-              job,
-              pollParams: { submitId: job.submitId, historyRecordId: job.historyRecordId },
-              download: true,
-              creditsBefore: Number(account.creditsRemaining) || 0,
-            });
-          })().catch(() => {});
-          backgroundTasks.add(p);
-          p.finally(() => backgroundTasks.delete(p));
-          recoveredIds.push(job.jobId);
+          if (triggerBackgroundJobRecovery(job, { timeoutMs: recoveryTimeoutMs })) {
+            recoveredIds.push(job.jobId);
+          }
         }
         sendJson(res, 202, { ok: true, recoveringCount: recoveredIds.length, jobIds: recoveredIds });
         return;

@@ -150,10 +150,16 @@ class DreaminaJobLedger {
     return sum;
   }
 
-  getRecoverableJobs() {
-    return Array.from(this.jobs.values()).filter(
-      (j) => j.status === 'running' && Boolean(j.submitId) && Boolean(j.accountId)
-    );
+  getRecoverableJobs({ includeTimedOut = false, jobIds = null } = {}) {
+    const idSet = Array.isArray(jobIds) && jobIds.length > 0 ? new Set(jobIds.map(String)) : null;
+    return Array.from(this.jobs.values()).filter((j) => {
+      if (!j.submitId || !j.accountId) return false;
+      if (idSet && !idSet.has(String(j.jobId))) return false;
+      if (j.status === 'running') return true;
+      if (includeTimedOut && j.status === 'failed' && j.errorCode === 'POLL_TIMEOUT') return true;
+      if (idSet && j.status === 'failed' && j.errorCode === 'POLL_TIMEOUT') return true;
+      return false;
+    });
   }
 
   listJobs({ status = null, accountId = null, accountIds = null, limit = 100 } = {}) {

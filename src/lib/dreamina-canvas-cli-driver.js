@@ -663,9 +663,9 @@ class DreaminaCanvasCliDriver {
     };
   }
 
-  async pollTask({ submitId, historyRecordId, timeoutMs = 600000, pollIntervalMs = 10000 } = {}) {
+  async pollTask({ submitId, historyRecordId, timeoutMs = 1800000, pollIntervalMs = 10000 } = {}) {
     const projectId = historyRecordId || this.projectId || (await this.ensureProjectId());
-    const timeoutSec = Math.max(10, Math.ceil((Number(timeoutMs) || 600000) / 1000));
+    const timeoutSec = Math.max(10, Math.ceil((Number(timeoutMs) || 1800000) / 1000));
     const intervalSec = Math.max(3, Math.ceil((Number(pollIntervalMs) || 10000) / 1000));
 
     const res = await this._run(

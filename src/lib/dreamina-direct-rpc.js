@@ -632,16 +632,28 @@ function classifyDreaminaResponse(rpcRes, contextLabel = 'rpc') {
       retryable: false,
     });
   }
+  // Check content/prompt rejection BEFORE account-ban or rate-limit checks so
+  // bad-request messages like "Can't generate..." or "content blocked" never bench an account.
   if (
-    lower.includes('ban') ||
-    lower.includes('suspend') ||
-    lower.includes('disabled') ||
-    lower.includes('frozen') ||
-    lower.includes('blocked') ||
-    lower.includes('abnormal') ||
-    lower.includes('restrict') ||
-    lower.includes('locked') ||
-    lower.includes('terminated')
+    lower.includes('sensitive') ||
+    lower.includes('safety') ||
+    lower.includes('policy') ||
+    lower.includes('violat') ||
+    lower.includes('inappropriate') ||
+    lower.includes("can't generate") ||
+    lower.includes('cannot generate') ||
+    lower.includes('unable to generate') ||
+    lower.includes('content blocked') ||
+    lower.includes('not compliant')
+  ) {
+    throw new DreaminaRpcError('SAFETY_REJECTED', `[DreaminaRpc:${contextLabel}] ${msg}`, {
+      ret,
+      retryable: false,
+    });
+  }
+  if (
+    /\b(account|user)\b.{0,24}\b(ban\w*|suspend\w*|disabl\w*|froz\w*|block\w*|abnormal|restrict\w*|lock\w*|terminat\w*)/i.test(lower) ||
+    /\b(banned|suspended|account frozen|account abnormal|account disabled|account locked|account terminated)\b/i.test(lower)
   ) {
     throw new DreaminaRpcError('ACCOUNT_BANNED', `[DreaminaRpc:${contextLabel}] ${msg}`, {
       ret,
@@ -654,16 +666,19 @@ function classifyDreaminaResponse(rpcRes, contextLabel = 'rpc') {
       retryable: false,
     });
   }
-  if (lower.includes('too many') || lower.includes('rate') || lower.includes('busy') || lower.includes('queue') || ret === '429') {
+  if (
+    ret === '429' ||
+    /\brate[\s_-]?limit/i.test(lower) ||
+    lower.includes('too many') ||
+    lower.includes('too frequent') ||
+    lower.includes('throttl') ||
+    lower.includes('system busy') ||
+    lower.includes('server busy') ||
+    lower.includes('try again later')
+  ) {
     throw new DreaminaRpcError('RATE_LIMITED', `[DreaminaRpc:${contextLabel}] ${msg}`, {
       ret,
       retryable: true,
-    });
-  }
-  if (lower.includes('sensitive') || lower.includes('safety') || lower.includes('policy') || lower.includes('violat')) {
-    throw new DreaminaRpcError('SAFETY_REJECTED', `[DreaminaRpc:${contextLabel}] ${msg}`, {
-      ret,
-      retryable: false,
     });
   }
 
@@ -1113,7 +1128,7 @@ class DreaminaDirectRpc {
   async pollTask({
     submitId,
     historyRecordId = null,
-    timeoutMs = 300000,
+    timeoutMs = 1800000,
     pollIntervalMs = 12000,
     initialDelayMs = 18000,
     jitterRatio = 0.3,
@@ -1160,10 +1175,10 @@ class DreaminaDirectRpc {
         });
       }
 
-      // Gentle step-up backoff after 60s so long renders stay super low-frequency
+      // Gentle step-up backoff so 15-30m renders stay ultra low-frequency
       const elapsed = Date.now() - startedAt;
-      const stepFactor = elapsed > 120000 ? 1.6 : elapsed > 60000 ? 1.3 : 1.0;
-      const nextWait = Math.min(jittered(baseInterval * stepFactor), Math.max(0, deadline - Date.now()));
+      const stepFactor = elapsed > 300000 ? 2.5 : elapsed > 120000 ? 1.8 : elapsed > 60000 ? 1.3 : 1.0;
+      const nextWait = Math.min(jittered(Math.min(35000, baseInterval * stepFactor)), Math.max(0, deadline - Date.now()));
       if (nextWait <= 0) break;
       await new Promise((r) => setTimeout(r, nextWait));
     }
