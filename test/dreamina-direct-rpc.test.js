@@ -196,6 +196,15 @@ describe('dreamina-direct-rpc: Signature, Payloads & Direct-RPC Client', () => {
       () => classifyDreaminaResponse({ ok: true, json: { ret: '429', errmsg: 'Rate limit exceeded, too many requests' } }, 'test'),
       (e) => e.code === 'RATE_LIMITED'
     );
+    // Regression: ret='1000' ("invalid parameter") is a 400 bad request, NOT AUTH_EXPIRED
+    assert.throws(
+      () => classifyDreaminaResponse({ ok: true, json: { ret: '1000', errmsg: 'invalid parameter' } }, 'test'),
+      (e) => e.code === 'INVALID_PARAMETER' && e.authExpired === false
+    );
+    assert.throws(
+      () => classifyDreaminaResponse({ ok: true, json: { ret: '1015', errmsg: 'user not logged in' } }, 'test'),
+      (e) => e.code === 'AUTH_EXPIRED' && e.authExpired === true
+    );
   });
 
   it('extracts video URL and metadata from history entry and runs mocked Direct-RPC lifecycle', async () => {

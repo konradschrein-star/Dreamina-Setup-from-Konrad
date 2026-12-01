@@ -619,10 +619,26 @@ function classifyDreaminaResponse(rpcRes, contextLabel = 'rpc') {
   const msg = String(json.errmsg || json.message || `ret=${ret}`);
   const lower = msg.toLowerCase();
 
-  if (ret === '1000' || ret === '401' || lower.includes('login') || lower.includes('not logged') || lower.includes('unauth')) {
+  // Note: ret === '1000' on Dreamina mweb/v1 means "invalid parameter" (400 bad request),
+  // NOT expired auth. Only classify as AUTH_EXPIRED on explicit auth codes/messages.
+  if (
+    ret === '401' ||
+    ret === '1015' ||
+    lower.includes('login') ||
+    lower.includes('not logged') ||
+    lower.includes('unauth') ||
+    lower.includes('session expired')
+  ) {
     throw new DreaminaRpcError('AUTH_EXPIRED', `[DreaminaRpc:${contextLabel}] ${msg}`, {
       ret,
       authExpired: true,
+      retryable: false,
+    });
+  }
+  if (ret === '1000' || lower.includes('invalid param')) {
+    throw new DreaminaRpcError('INVALID_PARAMETER', `[DreaminaRpc:${contextLabel}] ${msg}`, {
+      ret,
+      authExpired: false,
       retryable: false,
     });
   }

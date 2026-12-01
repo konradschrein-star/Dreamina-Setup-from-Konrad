@@ -418,6 +418,7 @@ function mapRpcErrorToHttp(err) {
   }
   switch (err.code) {
     case 'INVALID_PROMPT':
+    case 'INVALID_PARAMETER':
     case 'UNSUPPORTED_REFERENCE_IMAGE':
     case 'MEDIA_UPLOAD_REQUIRED':
     case 'TOO_MANY_MATERIALS':
