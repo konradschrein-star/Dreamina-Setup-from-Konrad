@@ -18,6 +18,11 @@ const MODEL_CATALOG = Object.freeze({
     minDurationSec: 4,
     maxDurationSec: 30,
     longVideoThresholdSec: 16,
+    unlimited: {
+      resolutions: ['480p', '720p'],
+      minDurationSec: 4,
+      maxDurationSec: 15,
+    },
     benefits: {
       '480p': { benefitType: 'seedance_25_480p_no_input_video_output', creditsPerSec: 15 },
       '720p': { benefitType: 'seedance_25_720p_no_input_video_output', creditsPerSec: 32 },
@@ -84,6 +89,11 @@ const MODEL_CATALOG = Object.freeze({
     aliases: ['dreamina_seedance_40_pro'],
     minDurationSec: 4,
     maxDurationSec: 15,
+    unlimited: {
+      resolutions: ['720p'],
+      minDurationSec: 4,
+      maxDurationSec: 15,
+    },
     benefits: {
       '480p': { benefitType: 'seedance_20_pro_480p_output', creditsPerSec: 7 },
       '720p': { benefitType: 'seedance_20_pro_720p_output', creditsPerSec: 15 },
@@ -251,6 +261,32 @@ function resolveModelSpec(rawModel = 'seedance-2.5') {
   return hit;
 }
 
+/**
+ * Returns true when CapCut/Dreamina's active Ultra unlimited (`limitfree_strategy`)
+ * tier covers the requested model, resolution, and duration without consuming credits:
+ *   - seedance-2.5: 480p and 720p, 4 <= durationSec <= 15
+ *   - seedance-2.0: 720p, 4 <= durationSec <= 15
+ */
+function isUnlimitedEligible(model = 'seedance-2.5', resolution = '480p', durationSec = 5) {
+  let rawModel = model;
+  let rawResolution = resolution;
+  let rawDuration = durationSec;
+  if (model && typeof model === 'object') {
+    rawModel = model.model ?? 'seedance-2.5';
+    rawResolution = model.resolution ?? '480p';
+    rawDuration = model.durationSec ?? model.duration ?? 5;
+  }
+  const key = String(rawModel || '').trim().toLowerCase();
+  const spec = ALIAS_LOOKUP.get(key);
+  if (!spec || !spec.unlimited) return false;
+  const resKey = normalizeResolutionKey(rawResolution);
+  if (!spec.unlimited.resolutions.includes(resKey)) return false;
+  const dur = Number(rawDuration);
+  if (!Number.isFinite(dur)) return false;
+  const roundedDur = Math.round(dur);
+  return roundedDur >= spec.unlimited.minDurationSec && roundedDur <= spec.unlimited.maxDurationSec;
+}
+
 function listSupportedModels() {
   return Object.values(MODEL_CATALOG).map((spec) => ({
     id: spec.id,
@@ -258,11 +294,19 @@ function listSupportedModels() {
     modelReqKey: spec.modelReqKey,
     minDurationSec: spec.minDurationSec,
     maxDurationSec: spec.maxDurationSec,
-    resolutions: Object.entries(spec.benefits).map(([resolution, b]) => ({
-      resolution,
-      benefitType: b.benefitType,
-      creditsPerSecond: b.creditsPerSec,
-    })),
+    unlimitedEligible: Boolean(spec.unlimited),
+    unlimitedResolutions: spec.unlimited ? [...spec.unlimited.resolutions] : [],
+    unlimitedMaxDurationSec: spec.unlimited ? spec.unlimited.maxDurationSec : null,
+    resolutions: Object.entries(spec.benefits).map(([resolution, b]) => {
+      const resUnlimited = Boolean(spec.unlimited && spec.unlimited.resolutions.includes(resolution));
+      return {
+        resolution,
+        benefitType: b.benefitType,
+        creditsPerSecond: b.creditsPerSec,
+        unlimitedEligible: resUnlimited,
+        unlimitedMaxDurationSec: resUnlimited ? spec.unlimited.maxDurationSec : null,
+      };
+    }),
   }));
 }
 
@@ -332,6 +376,7 @@ function estimateGenerationCost({
   }
 
   const billedDurationSec = durationSec + (hasInputVideo ? Math.max(0, Math.round(Number(inputVideoDurationSec) || 0)) : 0);
+  const unlimitedEligible = isUnlimitedEligible(spec.id, resKey, durationSec);
 
   return {
     model: spec.id,
@@ -344,6 +389,7 @@ function estimateGenerationCost({
     unit: 'second',
     creditsPerSecond,
     creditsRequired: creditsPerSecond * billedDurationSec,
+    unlimitedEligible,
     pricedFrom,
   };
 }
@@ -353,6 +399,7 @@ module.exports = {
   listSupportedModels,
   resolveModelSpec,
   normalizeResolutionKey,
+  isUnlimitedEligible,
   indexLiveBenefitPricing,
   estimateGenerationCost,
 };

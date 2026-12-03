@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const {
   listSupportedModels,
   resolveModelSpec,
+  isUnlimitedEligible,
   estimateGenerationCost,
   indexLiveBenefitPricing,
 } = require('../src/lib/dreamina-pricing');
@@ -84,5 +85,58 @@ describe('dreamina-pricing: Multi-Model Catalog & Authoritative Credit Estimator
       () => estimateGenerationCost({ model: 'seedance-2.5-flash', resolution: '4k', duration: 5 }),
       /UNSUPPORTED_RESOLUTION/
     );
+  });
+
+  it('determines unlimited eligibility accurately and exposes metadata on estimate and /v1/models', () => {
+    // Seedance 2.5: 480p and 720p, 4-15s only
+    assert.equal(isUnlimitedEligible('seedance-2.5', '480p', 4), true);
+    assert.equal(isUnlimitedEligible('seedance-2.5', '480p', 15), true);
+    assert.equal(isUnlimitedEligible('seedance-2.5', '720p', 4), true);
+    assert.equal(isUnlimitedEligible('seedance-2.5', '720p', 15), true);
+    assert.equal(isUnlimitedEligible('dreamina_seedance_45_pro', '720p', 10), true);
+    assert.equal(isUnlimitedEligible('seedance-2.5', '480p', 16), false);
+    assert.equal(isUnlimitedEligible('seedance-2.5', '720p', 30), false);
+    assert.equal(isUnlimitedEligible('seedance-2.5', '720p', 3), false);
+    assert.equal(isUnlimitedEligible('seedance-2.5', '1080p', 5), false);
+    assert.equal(isUnlimitedEligible('seedance-2.5', '4k', 5), false);
+
+    // Seedance 2.0: 720p, 4-15s only
+    assert.equal(isUnlimitedEligible('seedance-2.0', '720p', 4), true);
+    assert.equal(isUnlimitedEligible('seedance-2.0', '720p', 15), true);
+    assert.equal(isUnlimitedEligible('seedance-2.0', '480p', 5), false);
+    assert.equal(isUnlimitedEligible('seedance-2.0', '1080p', 5), false);
+
+    // Other models: not unlimited-eligible
+    assert.equal(isUnlimitedEligible('seedance-2.5-flash', '720p', 5), false);
+    assert.equal(isUnlimitedEligible('seedance-2.0-fast', '720p', 5), false);
+    assert.equal(isUnlimitedEligible('veo-3.1', '720p', 5), false);
+    assert.equal(isUnlimitedEligible('unknown-model', '720p', 5), false);
+
+    // estimateGenerationCost exposes unlimitedEligible
+    const eligibleEst = estimateGenerationCost({ model: 'seedance-2.5', resolution: '720p', duration: 4 });
+    assert.equal(eligibleEst.unlimitedEligible, true);
+    const longEst = estimateGenerationCost({ model: 'seedance-2.5', resolution: '720p', duration: 20 });
+    assert.equal(longEst.unlimitedEligible, false);
+    const hdEst = estimateGenerationCost({ model: 'seedance-2.5', resolution: '1080p', duration: 5 });
+    assert.equal(hdEst.unlimitedEligible, false);
+
+    // listSupportedModels exposes unlimited metadata per model and per resolution
+    const models = listSupportedModels();
+    const sd25 = models.find((m) => m.id === 'seedance-2.5');
+    assert.equal(sd25.unlimitedEligible, true);
+    assert.deepEqual(sd25.unlimitedResolutions, ['480p', '720p']);
+    assert.equal(sd25.unlimitedMaxDurationSec, 15);
+    assert.equal(sd25.resolutions.find((r) => r.resolution === '720p').unlimitedEligible, true);
+    assert.equal(sd25.resolutions.find((r) => r.resolution === '1080p').unlimitedEligible, false);
+
+    const sd20 = models.find((m) => m.id === 'seedance-2.0');
+    assert.equal(sd20.unlimitedEligible, true);
+    assert.deepEqual(sd20.unlimitedResolutions, ['720p']);
+    assert.equal(sd20.resolutions.find((r) => r.resolution === '480p').unlimitedEligible, false);
+    assert.equal(sd20.resolutions.find((r) => r.resolution === '720p').unlimitedEligible, true);
+
+    const veo = models.find((m) => m.id === 'veo-3.1');
+    assert.equal(veo.unlimitedEligible, false);
+    assert.deepEqual(veo.unlimitedResolutions, []);
   });
 });

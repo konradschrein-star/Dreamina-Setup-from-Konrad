@@ -83,6 +83,8 @@ class DreaminaJobLedger {
       resolution: fields.resolution || '480p',
       durationSec: Number(fields.durationSec) || 5,
       aspectRatio: fields.aspectRatio || '16:9',
+      enableUnlimited: Boolean(fields.enableUnlimited),
+      unlimitedEligible: Boolean(fields.unlimitedEligible),
       estimatedCredits: Number(fields.estimatedCredits) || 0,
       creditsSpent: fields.creditsSpent ?? null,
       submitId: fields.submitId || null,

@@ -18,7 +18,7 @@ const { loginDreaminaAccount } = require('./lib/dreamina-auth');
 const { DreaminaDirectRpc, DreaminaRpcError } = require('./lib/dreamina-direct-rpc');
 const { DreaminaCanvasCliDriver, resolveCanvasCliBinary } = require('./lib/dreamina-canvas-cli-driver');
 const { isBlockedPrivateHost } = require('./lib/dreamina-uploader');
-const { listSupportedModels, estimateGenerationCost } = require('./lib/dreamina-pricing');
+const { listSupportedModels, estimateGenerationCost, isUnlimitedEligible } = require('./lib/dreamina-pricing');
 const { computeAccountDispatchJitterMs } = require('./lib/fingerprint-guard');
 const { DreaminaJobLedger } = require('./lib/job-ledger');
 const { StaticProxyPool } = require('./lib/proxy-pool');
@@ -45,6 +45,16 @@ const DEFAULT_POLL_TIMEOUT_MS = 30 * 60 * 1000;
 const DEFAULT_CREDIT_REFRESH_INTERVAL_MS = 15 * 60 * 1000;
 const DEFAULT_MAX_QUEUE_DEPTH = 25;
 const DEFAULT_QUEUE_POLL_MS = 2000;
+
+function parseOptionalBoolean(val) {
+  if (val === undefined || val === null || val === '') return undefined;
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') return val !== 0;
+  const s = String(val).trim().toLowerCase();
+  if (s === 'true' || s === '1' || s === 'yes') return true;
+  if (s === 'false' || s === '0' || s === 'no') return false;
+  return undefined;
+}
 
 function validateWebhookUrl(rawUrl, { allowPrivate = false } = {}) {
   if (rawUrl === undefined || rawUrl === null || rawUrl === '') return null;
@@ -425,6 +435,7 @@ function mapRpcErrorToHttp(err) {
     case 'VIDEO_DURATION_EXCEEDED':
     case 'UNSUPPORTED_MODEL':
     case 'UNSUPPORTED_RESOLUTION':
+    case 'UNLIMITED_NOT_ELIGIBLE':
       return { status: 400, code: err.code };
     case 'AUTH_EXPIRED':
       return { status: 401, code: err.code };
@@ -525,6 +536,10 @@ function createApiServer(options = {}) {
       ? Math.max(15, Number(options.queuePollMs) || DEFAULT_QUEUE_POLL_MS)
       : DEFAULT_QUEUE_POLL_MS;
   const allowPrivateWebhooks = Boolean(options.allowPrivateWebhooks);
+  const autoUnlimited =
+    options.autoUnlimited !== undefined
+      ? Boolean(options.autoUnlimited)
+      : process.env.DREAMINA_AUTO_UNLIMITED !== 'false';
   const webhookRetryDelayMs =
     options.webhookRetryDelayMs !== undefined ? Math.max(0, Number(options.webhookRetryDelayMs) || 0) : 1000;
   const webhookFetch = typeof options.webhookFetch === 'function' ? options.webhookFetch : fetch;
@@ -595,6 +610,7 @@ function createApiServer(options = {}) {
       coverUrl: job.coverUrl || null,
       mediaUrl: job.mediaUrl || null,
       sizeBytes: job.sizeBytes || null,
+      enableUnlimited: Boolean(job.enableUnlimited),
       estimatedCredits: job.estimatedCredits ?? null,
       creditsSpent: job.creditsSpent ?? null,
       errorCode: job.errorCode || null,
@@ -887,13 +903,14 @@ function createApiServer(options = {}) {
       }
 
       // Avoid hammering /commerce/v1/benefits/user_credit after every single video:
-      // only poll live credit balance when creditRefreshIntervalMs has elapsed.
+      // only poll live credit balance when creditRefreshIntervalMs has elapsed,
+      // except for unlimited jobs where we always refresh live credits to verify real spend.
       let creditsAfter = Math.max(0, creditsBefore - (Number(job.estimatedCredits) || 0));
-      let creditsSpent = job.estimatedCredits;
+      let creditsSpent = Number(job.estimatedCredits) || 0;
       const lastRef = lastCreditRefreshAt.get(account.id) || 0;
       const shouldRefreshLive =
         typeof rpc.getCredits === 'function' &&
-        (creditRefreshIntervalMs === 0 || Date.now() - lastRef >= creditRefreshIntervalMs);
+        (Boolean(job.enableUnlimited) || creditRefreshIntervalMs === 0 || Date.now() - lastRef >= creditRefreshIntervalMs);
 
       if (shouldRefreshLive) {
         try {
@@ -909,9 +926,16 @@ function createApiServer(options = {}) {
         }
       }
 
+      const nextAccountStatus =
+        creditsAfter > 0
+          ? 'active'
+          : job.enableUnlimited && creditsAfter === creditsBefore && account.status !== 'exhausted'
+          ? (account.status || 'active')
+          : 'exhausted';
+
       store.updateAccount(account.id, {
         creditsRemaining: creditsAfter,
-        status: creditsAfter > 0 ? 'active' : 'exhausted',
+        status: nextAccountStatus,
         rateLimitHits: 0,
         lastError: null,
       });
@@ -1109,6 +1133,7 @@ function createApiServer(options = {}) {
           service: 'seedance-dreamina-api',
           zeroCdp: true,
           defaultBackend,
+          autoUnlimited,
           activeSessions: activeSessions.size,
           activeJobs: summary.activeJobs,
           queuedJobs: summary.queuedJobs,
@@ -1672,7 +1697,7 @@ function createApiServer(options = {}) {
         return;
       }
 
-      if (req.method === 'POST' && pathname === '/v1/video/generate') {
+      if (req.method === 'POST' && (pathname === '/v1/video/generate' || pathname === '/v1/video/generations' || pathname === '/v1/videos')) {
         const body = await readJsonBody(req, MAX_MEDIA_BODY_BYTES);
         const promptText = typeof body.prompt === 'string' ? body.prompt.trim() : '';
         const firstFrameInput = body.firstFrame || body.startFrame || body.imageUrl || null;
@@ -1735,6 +1760,42 @@ function createApiServer(options = {}) {
           hasInputVideo,
         });
 
+        const unlimitedEligible = isUnlimitedEligible(cost.model, cost.resolution, cost.durationSec);
+        const explicitEnableUnlimited = parseOptionalBoolean(
+          body.enableUnlimited !== undefined ? body.enableUnlimited : body.enable_unlimited
+        );
+        const unlimitedOnly = Boolean(
+          parseOptionalBoolean(body.unlimitedOnly !== undefined ? body.unlimitedOnly : body.unlimited_only)
+        );
+
+        if (unlimitedOnly && !unlimitedEligible) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'UNLIMITED_NOT_ELIGIBLE',
+            model: cost.model,
+            resolution: cost.resolution,
+            durationSec: cost.durationSec,
+            unlimitedEligible: false,
+            error: `Model "${cost.model}" at ${cost.resolution} for ${cost.durationSec}s is not eligible for Dreamina unlimited mode (eligible: seedance-2.5 480p/720p 4-15s, seedance-2.0 720p 4-15s).`,
+          });
+          return;
+        }
+        if (unlimitedOnly && explicitEnableUnlimited === false) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'UNLIMITED_NOT_ELIGIBLE',
+            error: 'Conflicting flags: unlimitedOnly cannot be combined with enableUnlimited=false.',
+          });
+          return;
+        }
+
+        const enableUnlimited =
+          explicitEnableUnlimited !== undefined
+            ? Boolean(explicitEnableUnlimited && unlimitedEligible)
+            : unlimitedOnly
+            ? true
+            : Boolean(autoUnlimited && unlimitedEligible);
+
         const leaseParams = {
           accountId: body.accountId || null,
           accountIds: Array.isArray(body.accountIds) ? body.accountIds : null,
@@ -1745,8 +1806,9 @@ function createApiServer(options = {}) {
           resolution: cost.resolution,
           durationSec: cost.durationSec,
           aspectRatio: body.aspectRatio || '16:9',
-          estimatedCredits: body.enableUnlimited ? 0 : cost.creditsRequired,
-          enableUnlimited: Boolean(body.enableUnlimited),
+          estimatedCredits: enableUnlimited ? 0 : cost.creditsRequired,
+          enableUnlimited,
+          unlimitedEligible,
         };
         const submitParams = {
           prompt: promptText,
@@ -1755,7 +1817,7 @@ function createApiServer(options = {}) {
           aspectRatio: body.aspectRatio,
           model: cost.model,
           seed: body.seed,
-          enableUnlimited: Boolean(body.enableUnlimited),
+          enableUnlimited,
           workspaceId: body.workspaceId,
           functionMode: body.functionMode,
           firstFrame: firstFrameInput,
@@ -1816,6 +1878,8 @@ function createApiServer(options = {}) {
             resolution: cost.resolution,
             durationSec: cost.durationSec,
             aspectRatio: leaseParams.aspectRatio,
+            enableUnlimited: Boolean(queuedJob.enableUnlimited),
+            unlimitedEligible: Boolean(queuedJob.unlimitedEligible),
             estimatedCredits: queuedJob.estimatedCredits,
           });
         };
@@ -1884,13 +1948,15 @@ function createApiServer(options = {}) {
             );
 
             sendJson(res, 202, {
+              ...submitted,
               ok: true,
               jobId: runningJob.jobId,
               status: 'running',
               accountId: account.id,
+              enableUnlimited: Boolean(runningJob.enableUnlimited),
+              unlimitedEligible: Boolean(runningJob.unlimitedEligible),
               estimatedCredits: runningJob.estimatedCredits,
               creditsBefore,
-              ...submitted,
             });
             return;
           }
@@ -1923,6 +1989,9 @@ function createApiServer(options = {}) {
             durationSec: submitted.durationSec,
             resolution: submitted.resolution,
             aspectRatio: submitted.aspectRatio,
+            enableUnlimited: Boolean(completedJob.enableUnlimited),
+            unlimitedEligible: Boolean(completedJob.unlimitedEligible),
+            upstreamEnableUnlimited: submitted.upstreamEnableUnlimited ?? null,
             estimatedCredits: completedJob.estimatedCredits,
             creditsSpent: completedJob.creditsSpent,
             creditsRemainingAfter: creditsAfter,

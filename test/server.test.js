@@ -255,6 +255,7 @@ describe('Seedance Dreamina HTTP API Server', () => {
       initialPollDelayMs: 0,
       pollIntervalMs: 5,
       creditRefreshIntervalMs: 0,
+      autoUnlimited: false,
       sessionFactory: async () => ({ async close() {} }),
       rpcFactory: (account) => ({
         async uploadImage(input) {
@@ -877,6 +878,148 @@ describe('Seedance Dreamina HTTP API Server', () => {
       assert.equal(recovered.job.status, 'completed');
       assert.equal(recovered.job.errorCode, null);
       assert.equal(recovered.job.mediaUrl, '/v1/media/sub-timeout-recover-1.mp4');
+    } finally {
+      await app.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('auto-enables unlimited mode on eligible jobs, respects explicit enableUnlimited=false, rejects unlimitedOnly on 1080p/30s, and refreshes live credits on unlimited completion', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-unlimited-test-'));
+    const submittedParams = [];
+    let getCreditsCalls = 0;
+    let liveCredits = 45902;
+
+    const app = createApiServer({
+      dataDir: tmpDir,
+      apiKey: 'unlim-secret',
+      minJobGapMs: 0,
+      initialPollDelayMs: 0,
+      pollIntervalMs: 5,
+      // Long refresh interval to prove unlimited completion bypasses throttle
+      creditRefreshIntervalMs: 60 * 60 * 1000,
+      sessionFactory: async () => ({ async close() {} }),
+      rpcFactory: () => ({
+        async getCredits() {
+          getCreditsCalls += 1;
+          return { vipCredit: liveCredits, giftCredit: 0, purchaseCredit: 0, totalCredits: liveCredits, vipLevel: 'ultra' };
+        },
+        async submitVideoGeneration(params) {
+          submittedParams.push({ ...params });
+          return {
+            submitId: `sub-u-${submittedParams.length}`,
+            taskId: `task-u-${submittedParams.length}`,
+            historyRecordId: `hist-u-${submittedParams.length}`,
+            durationSec: params.duration,
+            resolution: params.resolution,
+            aspectRatio: params.aspectRatio || '16:9',
+            model: params.model,
+            modelReqKey: 'dreamina_seedance_45_pro',
+            enableUnlimited: Boolean(params.enableUnlimited),
+            upstreamEnableUnlimited: Boolean(params.enableUnlimited),
+            estimatedCredits: params.enableUnlimited ? 0 : 128,
+          };
+        },
+        async pollTask({ submitId }) {
+          return { videoUrl: `https://cdn.example.invalid/${submitId}.mp4`, sizeBytes: 40 };
+        },
+        async downloadVideo(_url, destPath) {
+          fs.mkdirSync(path.dirname(destPath), { recursive: true });
+          const fakeMp4 = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypmp42'), Buffer.alloc(16)]);
+          fs.writeFileSync(destPath, fakeMp4);
+          return { destPath, bytes: fakeMp4.length };
+        },
+      }),
+    });
+
+    await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${app.server.address().port}`;
+    const hdrs = { Authorization: 'Bearer unlim-secret', 'Content-Type': 'application/json' };
+
+    try {
+      await fetch(`${base}/v1/accounts/import`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({
+          accounts: [{ id: 'acc_ultra', status: 'active', creditsRemaining: 45902, maxConcurrency: 1 }],
+        }),
+      });
+
+      // 1. unlimitedOnly rejects 1080p and 30s with HTTP 400 UNLIMITED_NOT_ELIGIBLE without submitting
+      const rej1080 = await fetch(`${base}/v1/video/generate`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({ prompt: 'HD shot', model: 'seedance-2.5', resolution: '1080p', duration: 5, unlimitedOnly: true }),
+      });
+      assert.equal(rej1080.status, 400);
+      assert.equal((await rej1080.json()).code, 'UNLIMITED_NOT_ELIGIBLE');
+
+      const rej30s = await fetch(`${base}/v1/video/generate`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({ prompt: 'Long shot', model: 'seedance-2.5', resolution: '720p', duration: 30, unlimited_only: true }),
+      });
+      assert.equal(rej30s.status, 400);
+      assert.equal((await rej30s.json()).code, 'UNLIMITED_NOT_ELIGIBLE');
+      assert.equal(submittedParams.length, 0);
+
+      // 2. Default autoUnlimited=true enables unlimited automatically for seedance-2.5 720p 4s
+      const autoRes = await fetch(`${base}/v1/video/generate`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({ prompt: 'Auto unlimited 720p', model: 'seedance-2.5', resolution: '720p', duration: 4 }),
+      });
+      assert.equal(autoRes.status, 200);
+      const autoJson = await autoRes.json();
+      assert.equal(autoJson.enableUnlimited, true);
+      assert.equal(autoJson.unlimitedEligible, true);
+      assert.equal(autoJson.estimatedCredits, 0);
+      assert.equal(autoJson.creditsSpent, 0);
+      assert.equal(autoJson.creditsRemainingAfter, 45902);
+      assert.equal(submittedParams[0].enableUnlimited, true);
+      assert.equal(getCreditsCalls, 1);
+
+      // 3. Explicit enableUnlimited=false opts out and bills normal credits
+      const paidRes = await fetch(`${base}/v1/video/generate`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({
+          prompt: 'Explicit paid 720p',
+          model: 'seedance-2.5',
+          resolution: '720p',
+          duration: 4,
+          enable_unlimited: false,
+        }),
+      });
+      assert.equal(paidRes.status, 200);
+      const paidJson = await paidRes.json();
+      assert.equal(paidJson.enableUnlimited, false);
+      assert.equal(paidJson.estimatedCredits, 128);
+      assert.equal(submittedParams[1].enableUnlimited, false);
+      // Throttled for paid job because last refresh was just done
+      assert.equal(getCreditsCalls, 1);
+
+      // 4. Unlimited job on 0-credit active account never flips account to exhausted when balance stays 0
+      app.store.updateAccount('acc_ultra', { creditsRemaining: 0, status: 'active' });
+      liveCredits = 0;
+      const zeroRes = await fetch(`${base}/v1/video/generate`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({
+          prompt: 'Zero balance unlimited',
+          model: 'seedance-2.0',
+          resolution: '720p',
+          duration: 5,
+          enable_unlimited: true,
+          unlimited_only: true,
+        }),
+      });
+      assert.equal(zeroRes.status, 200);
+      const zeroJson = await zeroRes.json();
+      assert.equal(zeroJson.enableUnlimited, true);
+      assert.equal(zeroJson.creditsSpent, 0);
+      assert.equal(getCreditsCalls, 2);
+      assert.equal(app.store.get('acc_ultra').status, 'active');
     } finally {
       await app.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -156,6 +156,24 @@ describe('dreamina-direct-rpc: Signature, Payloads & Direct-RPC Client', () => {
     assert.equal(veoFast.modelReqKey, 'dreamina_veo31_fast_generate_video');
     assert.equal(veoFast.benefitType, 'dreamina_veo_31_fast_720p_output');
     assert.equal(veoFast.estimatedCredits, 176);
+
+    // 5. Unlimited mode payload (`enable_unlimited: true`, sceneOptions.enableUnlimited: true, 0 estimated credits)
+    const unlim = buildGeneratePayload({
+      prompt: 'Zero-credit unlimited mode test',
+      model: 'seedance-2.5',
+      resolution: '720p',
+      duration: 4,
+      enableUnlimited: true,
+    });
+    assert.equal(unlim.enableUnlimited, true);
+    assert.equal(unlim.unlimitedEligible, true);
+    assert.equal(unlim.estimatedCredits, 0);
+    assert.equal(unlim.body.enable_unlimited, true);
+    assert.equal(unlim.body.extend.m_video_commerce_info.benefit_type, 'seedance_25_720p_no_input_video_output');
+    assert.equal(unlim.body.extend.m_video_commerce_info.amount, 4);
+    const unlimMetrics = JSON.parse(unlim.body.metrics_extra);
+    const unlimScene = JSON.parse(unlimMetrics.sceneOptions);
+    assert.equal(unlimScene[0].enableUnlimited, true);
   });
 
   it('classifies HTTP and ret error codes accurately', () => {

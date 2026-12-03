@@ -576,6 +576,8 @@ function buildGeneratePayload(params = {}) {
     hasInputVideo,
     hasReferenceImage,
     materialCount: materialList.length,
+    enableUnlimited: Boolean(params.enableUnlimited),
+    unlimitedEligible: Boolean(cost.unlimitedEligible),
     estimatedCredits: params.enableUnlimited ? 0 : cost.creditsRequired,
     creditsPerSecond: cost.creditsPerSecond,
     body: {
@@ -1137,6 +1139,9 @@ class DreaminaDirectRpc {
       hasInputVideo: built.hasInputVideo,
       hasReferenceImage: built.hasReferenceImage,
       materialCount: built.materialCount,
+      enableUnlimited: built.enableUnlimited,
+      unlimitedEligible: built.unlimitedEligible,
+      upstreamEnableUnlimited: typeof aigcData.enable_unlimited === 'boolean' ? aigcData.enable_unlimited : null,
       estimatedCredits: built.estimatedCredits,
     };
   }
