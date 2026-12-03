@@ -223,6 +223,24 @@ describe('dreamina-direct-rpc: Signature, Payloads & Direct-RPC Client', () => {
       () => classifyDreaminaResponse({ ok: true, json: { ret: '1015', errmsg: 'user not logged in' } }, 'test'),
       (e) => e.code === 'AUTH_EXPIRED' && e.authExpired === true
     );
+    // Regression: "Unlimited generations have ended. Future generations will use credits." (ret=1311)
+    // contains the word "credits" and MUST classify as UNLIMITED_UNAVAILABLE, NEVER INSUFFICIENT_CREDITS!
+    assert.throws(
+      () =>
+        classifyDreaminaResponse(
+          { ok: true, json: { ret: '1311', errmsg: 'Unlimited generations have ended. Future generations will use credits.' } },
+          'test'
+        ),
+      (e) => e.code === 'UNLIMITED_UNAVAILABLE'
+    );
+    assert.throws(
+      () => classifyDreaminaResponse({ ok: true, json: { ret: '1312', errmsg: 'unlimited concurrency exceeded' } }, 'test'),
+      (e) => e.code === 'UNLIMITED_CONCURRENCY_EXCEEDED' && e.retryable === true
+    );
+    assert.throws(
+      () => classifyDreaminaResponse({ ok: true, json: { ret: '-6', errmsg: 'shark not pass reject' } }, 'test'),
+      (e) => e.code === 'SHARK_REJECTED' && e.retryable === true
+    );
   });
 
   it('extracts video URL and metadata from history entry and runs mocked Direct-RPC lifecycle', async () => {

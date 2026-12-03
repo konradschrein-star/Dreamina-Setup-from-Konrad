@@ -445,6 +445,7 @@ function mapRpcErrorToHttp(err) {
       return { status: 422, code: err.code };
     case 'RATE_LIMITED':
     case 'ACCOUNT_PACE_LIMIT':
+    case 'UNLIMITED_CONCURRENCY_EXCEEDED':
       return { status: 429, code: err.code };
     case 'ACCOUNT_BANNED':
     case 'RISK_CHALLENGE':
@@ -452,8 +453,10 @@ function mapRpcErrorToHttp(err) {
     case 'VIP_MEMBERSHIP_REQUIRED':
       return { status: 403, code: err.code };
     case 'CLI_NOT_INSTALLED':
+    case 'SHARK_REJECTED':
       return { status: 503, code: err.code };
     case 'NO_ELIGIBLE_ACCOUNT':
+    case 'UNLIMITED_UNAVAILABLE':
       return { status: Number(err.statusCode) || 409, code: err.code };
     case 'POLL_TIMEOUT':
     case 'DOWNLOAD_TIMEOUT':
@@ -1044,11 +1047,44 @@ function createApiServer(options = {}) {
         skipProxyPreflight: Boolean(item.skipProxyPreflight || !account.proxy),
       });
       const rpc = buildRpc(account, session);
-      const submitted = await rpc.submitVideoGeneration(item.submitParams);
+      let effectiveEnableUnlimited = Boolean(item.submitParams?.enableUnlimited);
+      let effectiveEstimatedCredits = Number(item.leaseParams?.estimatedCredits) || 0;
+      let submitted;
+      try {
+        submitted = await rpc.submitVideoGeneration(item.submitParams);
+      } catch (submitErr) {
+        if (
+          submitErr instanceof DreaminaRpcError &&
+          submitErr.code === 'UNLIMITED_UNAVAILABLE' &&
+          effectiveEnableUnlimited &&
+          item.allowPaidFallback &&
+          Number(item.paidCreditsRequired) > 0
+        ) {
+          const capNow = jobLedger.inspectAccountCapacity(store.get(account.id) || account);
+          if (capNow.availableCredits >= item.paidCreditsRequired) {
+            effectiveEnableUnlimited = false;
+            effectiveEstimatedCredits = item.paidCreditsRequired;
+            jobLedger.updateJob(job.jobId, {
+              enableUnlimited: false,
+              estimatedCredits: item.paidCreditsRequired,
+            });
+            submitted = await rpc.submitVideoGeneration({
+              ...item.submitParams,
+              enableUnlimited: false,
+            });
+          } else {
+            throw submitErr;
+          }
+        } else {
+          throw submitErr;
+        }
+      }
       persistRpcMetadata(account.id, rpc);
 
       const runningJob = jobLedger.updateJob(job.jobId, {
         status: 'running',
+        enableUnlimited: effectiveEnableUnlimited,
+        estimatedCredits: effectiveEstimatedCredits,
         submitId: submitted.submitId,
         taskId: submitted.taskId,
         historyRecordId: submitted.historyRecordId,
@@ -1532,6 +1568,59 @@ function createApiServer(options = {}) {
         return;
       }
 
+      const unlimitedMatch = pathname.match(/^\/v1\/accounts\/([A-Za-z0-9._-]+)\/unlimited$/);
+      if (req.method === 'GET' && unlimitedMatch) {
+        const account = store.get(unlimitedMatch[1]);
+        if (!account) {
+          sendJson(res, 404, { ok: false, error: 'Account not found' });
+          return;
+        }
+        try {
+          const session = await getOrOpenSession(account, {
+            skipProxyPreflight: !account.proxy,
+          });
+          const rpc = buildRpc(account, session);
+          const [activeRes, historyRes, rawMeta] = await Promise.all([
+            typeof rpc.getUnlimitedBenefitCards === 'function'
+              ? rpc.getUnlimitedBenefitCards({ history: false }).catch((e) => ({ error: redact(e.message), cards: [] }))
+              : Promise.resolve({ cards: [] }),
+            typeof rpc.getUnlimitedBenefitCards === 'function'
+              ? rpc.getUnlimitedBenefitCards({ history: true }).catch((e) => ({ error: redact(e.message), cards: [] }))
+              : Promise.resolve({ cards: [] }),
+            typeof rpc.getRawBenefitMetadata === 'function'
+              ? rpc.getRawBenefitMetadata().catch(() => ({}))
+              : Promise.resolve({}),
+          ]);
+          persistRpcMetadata(account.id, rpc);
+          const limitfreeBenefits = [];
+          for (const item of Array.isArray(rawMeta?.metadata_list) ? rawMeta.metadata_list : []) {
+            for (const strat of item?.benefits_pay_strategy || []) {
+              if (strat?.benefit_type && strat.benefit_type.includes('seedance') && strat.limitfree_strategy) {
+                limitfreeBenefits.push({
+                  benefitType: strat.benefit_type,
+                  creditUnitPrice: strat?.credit_strategy?.credit_pricing_info?.credit_unit_price ?? null,
+                  limitfreeStrategy: strat.limitfree_strategy,
+                });
+              }
+            }
+          }
+          sendJson(res, 200, {
+            ok: true,
+            accountId: account.id,
+            activeCards: activeRes.cards || [],
+            activeError: activeRes.error || null,
+            historyCards: historyRes.cards || [],
+            historyError: historyRes.error || null,
+            limitfreeBenefits,
+          });
+        } catch (err) {
+          handleRpcFailure(account.id, err);
+          const mapped = mapRpcErrorToHttp(err);
+          sendJson(res, mapped.status, { ok: false, code: mapped.code, error: redact(err.message || String(err)) });
+        }
+        return;
+      }
+
       if (req.method === 'GET' && pathname === '/v1/jobs') {
         const status = reqUrl.searchParams.get('status') || null;
         const accountId = reqUrl.searchParams.get('accountId') || null;
@@ -1855,6 +1944,8 @@ function createApiServer(options = {}) {
             jobId: queuedJob.jobId,
             leaseParams,
             submitParams,
+            allowPaidFallback: !unlimitedOnly && explicitEnableUnlimited === undefined,
+            paidCreditsRequired: cost.creditsRequired,
             pollOptions: {
               timeoutMs: body.timeoutMs,
               pollIntervalMs: body.pollIntervalMs,
@@ -1919,11 +2010,47 @@ function createApiServer(options = {}) {
             skipProxyPreflight: Boolean(body.skipProxyPreflight || !account.proxy),
           });
           const rpc = buildRpc(account, session);
-          const submitted = await rpc.submitVideoGeneration(submitParams);
+          let effectiveEnableUnlimited = enableUnlimited;
+          let effectiveEstimatedCredits = leaseParams.estimatedCredits;
+          let submitted;
+          try {
+            submitted = await rpc.submitVideoGeneration(submitParams);
+          } catch (submitErr) {
+            // If autoUnlimited optimistically requested unlimited mode on an account whose
+            // unlimited benefit card expired (ret=1311), fall back cleanly to paid credits
+            // ONLY when the caller did NOT specify unlimitedOnly=true and account can pay.
+            if (
+              submitErr instanceof DreaminaRpcError &&
+              submitErr.code === 'UNLIMITED_UNAVAILABLE' &&
+              effectiveEnableUnlimited &&
+              !unlimitedOnly &&
+              explicitEnableUnlimited === undefined
+            ) {
+              const capNow = jobLedger.inspectAccountCapacity(store.get(account.id) || account);
+              if (capNow.availableCredits >= cost.creditsRequired) {
+                effectiveEnableUnlimited = false;
+                effectiveEstimatedCredits = cost.creditsRequired;
+                jobLedger.updateJob(job.jobId, {
+                  enableUnlimited: false,
+                  estimatedCredits: cost.creditsRequired,
+                });
+                submitted = await rpc.submitVideoGeneration({
+                  ...submitParams,
+                  enableUnlimited: false,
+                });
+              } else {
+                throw submitErr;
+              }
+            } else {
+              throw submitErr;
+            }
+          }
           persistRpcMetadata(account.id, rpc);
 
           const runningJob = jobLedger.updateJob(job.jobId, {
             status: 'running',
+            enableUnlimited: effectiveEnableUnlimited,
+            estimatedCredits: effectiveEstimatedCredits,
             submitId: submitted.submitId,
             taskId: submitted.taskId,
             historyRecordId: submitted.historyRecordId,

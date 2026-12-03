@@ -644,6 +644,32 @@ function classifyDreaminaResponse(rpcRes, contextLabel = 'rpc') {
       retryable: false,
     });
   }
+  if (
+    ret === '1311' ||
+    lower.includes('unlimited generations have ended') ||
+    lower.includes('unlimited benefit') ||
+    lower.includes('unlimited unavailable')
+  ) {
+    throw new DreaminaRpcError('UNLIMITED_UNAVAILABLE', `[DreaminaRpc:${contextLabel}] ${msg}`, {
+      ret,
+      authExpired: false,
+      retryable: false,
+    });
+  }
+  if (ret === '1312' || lower.includes('unlimited concurrency')) {
+    throw new DreaminaRpcError('UNLIMITED_CONCURRENCY_EXCEEDED', `[DreaminaRpc:${contextLabel}] ${msg}`, {
+      ret,
+      authExpired: false,
+      retryable: true,
+    });
+  }
+  if (ret === '-6' || lower.includes('shark not pass')) {
+    throw new DreaminaRpcError('SHARK_REJECTED', `[DreaminaRpc:${contextLabel}] ${msg}`, {
+      ret,
+      authExpired: false,
+      retryable: true,
+    });
+  }
   if (lower.includes('credit') || lower.includes('insufficient') || lower.includes('balance') || ret === '1006') {
     throw new DreaminaRpcError('INSUFFICIENT_CREDITS', `[DreaminaRpc:${contextLabel}] ${msg}`, {
       ret,
@@ -896,6 +922,39 @@ class DreaminaDirectRpc {
     const index = indexLiveBenefitPricing(json.data);
     this._livePricingIndex = index;
     return index;
+  }
+
+  async getRawBenefitMetadata() {
+    const json = await this._postJson(
+      'commerce',
+      '/commerce/v3/resource/benefit_metadata',
+      {},
+      {
+        query_list: [
+          { resource_type: 'aigc', resource_id: 'get_all', benefit_type_list: [] },
+          { resource_type: 'normal_func', resource_id: 'get_all', benefit_type_list: [] },
+        ],
+      },
+      'benefit_metadata'
+    );
+    return json.data || {};
+  }
+
+  async getUnlimitedBenefitCards({ history = false, limit = 50 } = {}) {
+    const json = await this._postJson(
+      'commerce',
+      '/commerce/v3/benefits/query_unlimited_benefit_cards',
+      {},
+      { history: Boolean(history), limit: Math.max(1, Math.min(50, Number(limit) || 50)) },
+      'query_unlimited_benefit_cards',
+      { skipDefaultQuery: true, omitLoc: true }
+    );
+    const cards = Array.isArray(json.data?.cards) ? json.data.cards : [];
+    return {
+      cards,
+      nextCursor: json.data?.next_cursor || null,
+      raw: json.data || {},
+    };
   }
 
   async createWorkspace(name = 'Untitled chat') {

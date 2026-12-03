@@ -1025,4 +1025,121 @@ describe('Seedance Dreamina HTTP API Server', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('handles UNLIMITED_UNAVAILABLE (ret=1311) without exhausting account: rejects unlimitedOnly with 409 and falls back to paid for autoUnlimited', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sd-unlim-1311-'));
+    const calls = [];
+
+    const app = createApiServer({
+      dataDir: tmpDir,
+      apiKey: 'unlim-1311-secret',
+      minJobGapMs: 0,
+      initialPollDelayMs: 0,
+      pollIntervalMs: 5,
+      creditRefreshIntervalMs: 0,
+      sessionFactory: async () => ({ async close() {} }),
+      rpcFactory: () => ({
+        async getCredits() {
+          return { vipCredit: 45950, giftCredit: 0, purchaseCredit: 0, totalCredits: 45950, vipLevel: 'ultra' };
+        },
+        async getUnlimitedBenefitCards({ history }) {
+          return { cards: history ? [{ card_id: 'old_1', model_name: 'Seedance 2.5', status: 'expired' }] : [] };
+        },
+        async getRawBenefitMetadata() {
+          return { metadata_list: [] };
+        },
+        async submitVideoGeneration(params) {
+          calls.push({ enableUnlimited: Boolean(params.enableUnlimited) });
+          if (params.enableUnlimited) {
+            throw new DreaminaRpcError(
+              'UNLIMITED_UNAVAILABLE',
+              '[DreaminaRpc:aigc_draft/generate] Unlimited generations have ended. Future generations will use credits.',
+              { ret: '1311' }
+            );
+          }
+          return {
+            submitId: 'sub-paid-fb-1',
+            taskId: 'task-paid-fb-1',
+            historyRecordId: 'hist-paid-fb-1',
+            durationSec: params.duration,
+            resolution: params.resolution,
+            aspectRatio: '16:9',
+            model: params.model,
+            modelReqKey: 'dreamina_seedance_45_pro',
+            enableUnlimited: false,
+            estimatedCredits: 128,
+          };
+        },
+        async pollTask({ submitId }) {
+          return { videoUrl: `https://cdn.example.invalid/${submitId}.mp4`, sizeBytes: 40 };
+        },
+        async downloadVideo(_url, destPath) {
+          fs.mkdirSync(path.dirname(destPath), { recursive: true });
+          const fakeMp4 = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypmp42'), Buffer.alloc(16)]);
+          fs.writeFileSync(destPath, fakeMp4);
+          return { destPath, bytes: fakeMp4.length };
+        },
+      }),
+    });
+
+    await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${app.server.address().port}`;
+    const hdrs = { Authorization: 'Bearer unlim-1311-secret', 'Content-Type': 'application/json' };
+
+    try {
+      await fetch(`${base}/v1/accounts/import`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({
+          accounts: [{ id: 'acc_expired_unlim', status: 'active', creditsRemaining: 45950, maxConcurrency: 1 }],
+        }),
+      });
+
+      // 1. GET /v1/accounts/:id/unlimited exposes live cards
+      const uInfo = await fetch(`${base}/v1/accounts/acc_expired_unlim/unlimited`, { headers: hdrs }).then((r) => r.json());
+      assert.equal(uInfo.ok, true);
+      assert.equal(uInfo.activeCards.length, 0);
+      assert.equal(uInfo.historyCards.length, 1);
+
+      // 2. unlimitedOnly:true fails fast with 409 UNLIMITED_UNAVAILABLE and NEVER zeroes credits or marks exhausted!
+      const strictRes = await fetch(`${base}/v1/video/generate`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({
+          prompt: 'Strict unlimited only',
+          model: 'seedance-2.5',
+          resolution: '720p',
+          duration: 4,
+          enableUnlimited: true,
+          unlimitedOnly: true,
+        }),
+      });
+      assert.equal(strictRes.status, 409);
+      assert.equal((await strictRes.json()).code, 'UNLIMITED_UNAVAILABLE');
+      assert.equal(app.store.get('acc_expired_unlim').status, 'active');
+      assert.equal(app.store.get('acc_expired_unlim').creditsRemaining, 45950);
+      assert.equal(calls.length, 1);
+
+      // 3. Default autoUnlimited (without unlimitedOnly) tries unlimited, sees 1311, and falls back to paid seamlessly
+      const autoFbRes = await fetch(`${base}/v1/video/generate`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({
+          prompt: 'Auto fallback to paid',
+          model: 'seedance-2.5',
+          resolution: '720p',
+          duration: 4,
+        }),
+      });
+      assert.equal(autoFbRes.status, 200);
+      const autoFbJson = await autoFbRes.json();
+      assert.equal(autoFbJson.enableUnlimited, false);
+      assert.equal(autoFbJson.estimatedCredits, 128);
+      assert.deepEqual(calls, [{ enableUnlimited: true }, { enableUnlimited: true }, { enableUnlimited: false }]);
+      assert.equal(app.store.get('acc_expired_unlim').status, 'active');
+    } finally {
+      await app.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
