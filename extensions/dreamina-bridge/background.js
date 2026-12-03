@@ -524,7 +524,18 @@ async function handleCommand(msg) {
       let needsWait = true;
       if (existing && existing.length > 0) {
         const hit = existing[0];
-        if (!forceReload && hit.status === 'complete' && hit.url && hit.url.startsWith(targetUrl.split('?')[0])) {
+        let targetOrigin = '';
+        try {
+          targetOrigin = new URL(targetUrl).origin;
+        } catch {
+          targetOrigin = '';
+        }
+        const alreadyLoadedOnOrigin =
+          !forceReload &&
+          hit.status === 'complete' &&
+          hit.url &&
+          (hit.url.startsWith(targetUrl.split('?')[0]) || (targetOrigin && hit.url.startsWith(`${targetOrigin}/`)));
+        if (alreadyLoadedOnOrigin) {
           tab = await chrome.tabs.update(hit.id, { active: true });
           needsWait = false;
         } else {

@@ -356,11 +356,15 @@ class DreaminaBridgeSession {
   }
 
   async navigateOrOpen(url, matchPrefix, opts = {}) {
-    return this.call('navigate_or_open', {
-      url,
-      matchPrefix,
-      forceReload: Boolean(opts && opts.forceReload),
-    });
+    return this.call(
+      'navigate_or_open',
+      {
+        url,
+        matchPrefix,
+        forceReload: Boolean(opts && opts.forceReload),
+      },
+      35000
+    );
   }
 
   async seedCookies(cookies) {
