@@ -106,9 +106,14 @@ describe('dreamina-pricing: Multi-Model Catalog & Authoritative Credit Estimator
     assert.equal(isUnlimitedEligible('seedance-2.0', '480p', 5), false);
     assert.equal(isUnlimitedEligible('seedance-2.0', '1080p', 5), false);
 
+    // Seedance 2.0 Fast & Mini: 720p, 4-15s (Ultra subscription bonus unlimited cards)
+    assert.equal(isUnlimitedEligible('seedance-2.0-fast', '720p', 5), true);
+    assert.equal(isUnlimitedEligible('seedance-2.0-fast', '1080p', 5), false);
+    assert.equal(isUnlimitedEligible('seedance-2.0-mini', '720p', 5), true);
+    assert.equal(isUnlimitedEligible('seedance-2.0-mini', '1080p', 5), false);
+
     // Other models: not unlimited-eligible
     assert.equal(isUnlimitedEligible('seedance-2.5-flash', '720p', 5), false);
-    assert.equal(isUnlimitedEligible('seedance-2.0-fast', '720p', 5), false);
     assert.equal(isUnlimitedEligible('veo-3.1', '720p', 5), false);
     assert.equal(isUnlimitedEligible('unknown-model', '720p', 5), false);
 

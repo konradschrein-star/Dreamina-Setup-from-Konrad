@@ -1120,7 +1120,26 @@ describe('Seedance Dreamina HTTP API Server', () => {
       assert.equal(app.store.get('acc_expired_unlim').creditsRemaining, 45950);
       assert.equal(calls.length, 1);
 
-      // 3. Default autoUnlimited (without unlimitedOnly) tries unlimited, sees 1311, and falls back to paid seamlessly
+      // 2b. Second strict unlimitedOnly request hits fast-path 1311 cooldown cache (no duplicate upstream RPC)
+      const strictCachedRes = await fetch(`${base}/v1/video/generate`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({
+          prompt: 'Strict unlimited cached',
+          model: 'seedance-2.5',
+          resolution: '720p',
+          duration: 4,
+          enableUnlimited: true,
+          unlimitedOnly: true,
+        }),
+      });
+      assert.equal(strictCachedRes.status, 409);
+      const strictCachedJson = await strictCachedRes.json();
+      assert.equal(strictCachedJson.code, 'UNLIMITED_UNAVAILABLE');
+      assert.equal(strictCachedJson.cached, true);
+      assert.equal(calls.length, 1);
+
+      // 3. Default autoUnlimited (without unlimitedOnly) skips doomed unlimited call via cooldown and goes straight to paid
       const autoFbRes = await fetch(`${base}/v1/video/generate`, {
         method: 'POST',
         headers: hdrs,
@@ -1135,8 +1154,30 @@ describe('Seedance Dreamina HTTP API Server', () => {
       const autoFbJson = await autoFbRes.json();
       assert.equal(autoFbJson.enableUnlimited, false);
       assert.equal(autoFbJson.estimatedCredits, 128);
-      assert.deepEqual(calls, [{ enableUnlimited: true }, { enableUnlimited: true }, { enableUnlimited: false }]);
+      assert.deepEqual(calls, [{ enableUnlimited: true }, { enableUnlimited: false }]);
       assert.equal(app.store.get('acc_expired_unlim').status, 'active');
+
+      // 4. Clearing cooldown via /unlimited lets autoUnlimited probe unlimited once and fall back inline on 1311
+      await fetch(`${base}/v1/accounts/acc_expired_unlim/unlimited`, { headers: hdrs });
+      const inlineFbRes = await fetch(`${base}/v1/video/generate`, {
+        method: 'POST',
+        headers: hdrs,
+        body: JSON.stringify({
+          prompt: 'Inline 1311 fallback to paid',
+          model: 'seedance-2.5',
+          resolution: '720p',
+          duration: 4,
+        }),
+      });
+      assert.equal(inlineFbRes.status, 200);
+      const inlineFbJson = await inlineFbRes.json();
+      assert.equal(inlineFbJson.enableUnlimited, false);
+      assert.deepEqual(calls, [
+        { enableUnlimited: true },
+        { enableUnlimited: false },
+        { enableUnlimited: true },
+        { enableUnlimited: false },
+      ]);
     } finally {
       await app.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

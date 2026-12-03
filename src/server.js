@@ -543,6 +543,10 @@ function createApiServer(options = {}) {
     options.autoUnlimited !== undefined
       ? Boolean(options.autoUnlimited)
       : process.env.DREAMINA_AUTO_UNLIMITED !== 'false';
+  const unlimitedCooldownMs =
+    options.unlimitedCooldownMs !== undefined
+      ? Math.max(0, Number(options.unlimitedCooldownMs) || 0)
+      : 15 * 60 * 1000;
   const webhookRetryDelayMs =
     options.webhookRetryDelayMs !== undefined ? Math.max(0, Number(options.webhookRetryDelayMs) || 0) : 1000;
   const webhookFetch = typeof options.webhookFetch === 'function' ? options.webhookFetch : fetch;
@@ -581,7 +585,23 @@ function createApiServer(options = {}) {
   const auditedSessions = new Set();
   const lastDispatchAt = new Map();
   const lastCreditRefreshAt = new Map();
+  const unlimitedUnavailableUntil = new Map();
   const backgroundTasks = new Set();
+
+  function markUnlimitedUnavailable(accountId, model, resolution) {
+    if (unlimitedCooldownMs <= 0) return;
+    unlimitedUnavailableUntil.set(`${accountId}:${model}:${resolution}`, Date.now() + unlimitedCooldownMs);
+  }
+
+  function isUnlimitedCooledDown(accountId, model, resolution) {
+    const until = unlimitedUnavailableUntil.get(`${accountId}:${model}:${resolution}`);
+    if (!until) return false;
+    if (Date.now() >= until) {
+      unlimitedUnavailableUntil.delete(`${accountId}:${model}:${resolution}`);
+      return false;
+    }
+    return true;
+  }
   const recoveringJobIds = new Set();
   const lastRecoveryAttemptAt = new Map();
   const pendingQueue = [];
@@ -1053,6 +1073,9 @@ function createApiServer(options = {}) {
       try {
         submitted = await rpc.submitVideoGeneration(item.submitParams);
       } catch (submitErr) {
+        if (submitErr instanceof DreaminaRpcError && submitErr.code === 'UNLIMITED_UNAVAILABLE') {
+          markUnlimitedUnavailable(account.id, item.submitParams.model, item.submitParams.resolution);
+        }
         if (
           submitErr instanceof DreaminaRpcError &&
           submitErr.code === 'UNLIMITED_UNAVAILABLE' &&
@@ -1580,17 +1603,23 @@ function createApiServer(options = {}) {
             skipProxyPreflight: !account.proxy,
           });
           const rpc = buildRpc(account, session);
-          const [activeRes, historyRes, rawMeta] = await Promise.all([
+          // Run sequentially so ensureTabReady() resolves once without racing navigateOrOpen
+          const activeRes =
             typeof rpc.getUnlimitedBenefitCards === 'function'
-              ? rpc.getUnlimitedBenefitCards({ history: false }).catch((e) => ({ error: redact(e.message), cards: [] }))
-              : Promise.resolve({ cards: [] }),
+              ? await rpc.getUnlimitedBenefitCards({ history: false }).catch((e) => ({ error: redact(e.message), cards: [] }))
+              : { cards: [] };
+          const historyRes =
             typeof rpc.getUnlimitedBenefitCards === 'function'
-              ? rpc.getUnlimitedBenefitCards({ history: true }).catch((e) => ({ error: redact(e.message), cards: [] }))
-              : Promise.resolve({ cards: [] }),
+              ? await rpc.getUnlimitedBenefitCards({ history: true }).catch((e) => ({ error: redact(e.message), cards: [] }))
+              : { cards: [] };
+          const rawMeta =
             typeof rpc.getRawBenefitMetadata === 'function'
-              ? rpc.getRawBenefitMetadata().catch(() => ({}))
-              : Promise.resolve({}),
-          ]);
+              ? await rpc.getRawBenefitMetadata().catch(() => ({}))
+              : {};
+          // Clear any cached unlimited-unavailable cooldowns for this account on manual inspection
+          for (const k of Array.from(unlimitedUnavailableUntil.keys())) {
+            if (k.startsWith(`${account.id}:`)) unlimitedUnavailableUntil.delete(k);
+          }
           persistRpcMetadata(account.id, rpc);
           const limitfreeBenefits = [];
           for (const item of Array.isArray(rawMeta?.metadata_list) ? rawMeta.metadata_list : []) {
@@ -1865,7 +1894,7 @@ function createApiServer(options = {}) {
             resolution: cost.resolution,
             durationSec: cost.durationSec,
             unlimitedEligible: false,
-            error: `Model "${cost.model}" at ${cost.resolution} for ${cost.durationSec}s is not eligible for Dreamina unlimited mode (eligible: seedance-2.5 480p/720p 4-15s, seedance-2.0 720p 4-15s).`,
+            error: `Model "${cost.model}" at ${cost.resolution} for ${cost.durationSec}s is not eligible for Dreamina unlimited mode (eligible: seedance-2.5 480p/720p, seedance-2.0 720p, seedance-2.0-fast 720p, seedance-2.0-mini 720p, 4-15s).`,
           });
           return;
         }
@@ -1878,12 +1907,43 @@ function createApiServer(options = {}) {
           return;
         }
 
-        const enableUnlimited =
+        let enableUnlimited =
           explicitEnableUnlimited !== undefined
             ? Boolean(explicitEnableUnlimited && unlimitedEligible)
             : unlimitedOnly
             ? true
             : Boolean(autoUnlimited && unlimitedEligible);
+
+        // Fast-path cooldown check when CapCut recently returned ret=1311 (UNLIMITED_UNAVAILABLE)
+        // for all candidate accounts on this model+resolution, avoiding redundant CapCut calls.
+        if (enableUnlimited) {
+          const scopeIds = Array.isArray(body.accountIds) ? new Set(body.accountIds.map(String)) : null;
+          const scopedAccounts = Array.from(store.accounts.values()).filter((a) => {
+            if (body.accountId && a.id !== body.accountId) return false;
+            if (scopeIds && !scopeIds.has(String(a.id))) return false;
+            if (body.ownerId && String(a.ownerId || 'operator') !== String(body.ownerId)) return false;
+            return true;
+          });
+          if (
+            scopedAccounts.length > 0 &&
+            scopedAccounts.every((a) => isUnlimitedCooledDown(a.id, cost.model, cost.resolution))
+          ) {
+            if (unlimitedOnly) {
+              sendJson(res, 409, {
+                ok: false,
+                code: 'UNLIMITED_UNAVAILABLE',
+                model: cost.model,
+                resolution: cost.resolution,
+                cached: true,
+                error: `Unlimited entitlement is not currently active on available accounts for "${cost.model}" at ${cost.resolution}.`,
+              });
+              return;
+            }
+            if (explicitEnableUnlimited === undefined) {
+              enableUnlimited = false;
+            }
+          }
+        }
 
         const leaseParams = {
           accountId: body.accountId || null,
@@ -2016,6 +2076,9 @@ function createApiServer(options = {}) {
           try {
             submitted = await rpc.submitVideoGeneration(submitParams);
           } catch (submitErr) {
+            if (submitErr instanceof DreaminaRpcError && submitErr.code === 'UNLIMITED_UNAVAILABLE') {
+              markUnlimitedUnavailable(account.id, cost.model, cost.resolution);
+            }
             // If autoUnlimited optimistically requested unlimited mode on an account whose
             // unlimited benefit card expired (ret=1311), fall back cleanly to paid credits
             // ONLY when the caller did NOT specify unlimitedOnly=true and account can pay.

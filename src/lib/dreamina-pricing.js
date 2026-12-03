@@ -114,6 +114,11 @@ const MODEL_CATALOG = Object.freeze({
     aliases: ['dreamina_seedance_40'],
     minDurationSec: 4,
     maxDurationSec: 15,
+    unlimited: {
+      resolutions: ['720p'],
+      minDurationSec: 4,
+      maxDurationSec: 15,
+    },
     benefits: {
       '480p': { benefitType: 'seedance_20_fast_480p_output', creditsPerSec: 6 },
       '720p': { benefitType: 'seedance_20_fast_720p_output', creditsPerSec: 7 },
@@ -132,6 +137,11 @@ const MODEL_CATALOG = Object.freeze({
     aliases: ['dreamina_seedance_40_mini'],
     minDurationSec: 4,
     maxDurationSec: 15,
+    unlimited: {
+      resolutions: ['720p'],
+      minDurationSec: 4,
+      maxDurationSec: 15,
+    },
     benefits: {
       '720p': { benefitType: 'seedance_20_mini_720p_output', creditsPerSec: 5 },
       '1080p': { benefitType: 'seedance_20_mini_1080p_output', creditsPerSec: 10 },
@@ -262,10 +272,12 @@ function resolveModelSpec(rawModel = 'seedance-2.5') {
 }
 
 /**
- * Returns true when CapCut/Dreamina's active Ultra unlimited (`limitfree_strategy`)
- * tier covers the requested model, resolution, and duration without consuming credits:
+ * Returns true when CapCut/Dreamina's Ultra unlimited / subscription bonus tier
+ * can cover the requested model, resolution, and duration without consuming credits:
  *   - seedance-2.5: 480p and 720p, 4 <= durationSec <= 15
  *   - seedance-2.0: 720p, 4 <= durationSec <= 15
+ *   - seedance-2.0-fast: 720p, 4 <= durationSec <= 15
+ *   - seedance-2.0-mini: 720p, 4 <= durationSec <= 15
  */
 function isUnlimitedEligible(model = 'seedance-2.5', resolution = '480p', durationSec = 5) {
   let rawModel = model;
